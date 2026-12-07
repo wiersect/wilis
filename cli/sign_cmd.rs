@@ -21,9 +21,14 @@ pub fn run_sign_keygen(out_prefix: &str, height: u8) -> Result<()> {
             "key output prefix must be a non-empty file prefix (not a directory)".into(),
         ));
     }
-    let (sk, pk) = SigningKey::generate(height)?;
     let sk_path = format!("{out_prefix}.wsk");
     let pk_path = format!("{out_prefix}.wpk");
+    if fs::symlink_metadata(&sk_path).is_ok() || fs::symlink_metadata(&pk_path).is_ok() {
+        return Err(WilisError::InvalidFormat(format!(
+            "refusing to overwrite existing key files '{sk_path}' or '{pk_path}'"
+        )));
+    }
+    let (sk, pk) = SigningKey::generate(height)?;
 
     let mut sk_bytes = sk.to_bytes();
     let write_sk = write_secret_file(Path::new(&sk_path), &sk_bytes);
@@ -124,7 +129,7 @@ pub fn run_verify_file(pk_path: &str, input_path: &str, sig_path: &str) -> Resul
 
     let valid = match sig.version {
         SIG_VERSION_V1 => {
-            let message = fs::read(input_path)?;
+            let message = read_bounded_file(Path::new(input_path), 64 * 1024 * 1024)?;
             pk.verify(&message, &sig)
         }
         SIG_VERSION_V2 => {

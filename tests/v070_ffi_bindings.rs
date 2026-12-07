@@ -1,5 +1,6 @@
-//! Comprehensive Rust verification of all 12 new v0.7.0 C-ABI exports (33 total)
-//! including two-call variable output sizing, error-path wiping, null/overlap rejection,
+//! Comprehensive Rust verification of all v0.7.0 / v0.7.1 C-ABI exports (35 total)
+//! including two-call variable output sizing, non-consuming `wilis_sign_message` sizing,
+//! explicit-nonce `WilisAEAD-SIV`, error-path wiping, null/overlap rejection,
 //! authentication rejection, and decompression-bomb enforcement.
 
 use std::ffi::CStr;
@@ -8,8 +9,10 @@ use std::ptr;
 use wilis::ffi::c_api::{
     wilis_ct_eq, wilis_fpe_decrypt, wilis_fpe_encrypt, wilis_kdf_parallel_derive, wilis_kem_keygen,
     wilis_lz_compress, wilis_lz_decompress, wilis_mnemonic_decode, wilis_mnemonic_encode,
-    wilis_signcrypt, wilis_slh_keygen, wilis_totp_at, wilis_unsigncrypt, wilis_version,
-    wilis_zeroize, WILIS_ERR_AUTH_FAILED, WILIS_ERR_BUF_TOO_SMALL, WILIS_ERR_INVALID_ARG, WILIS_OK,
+    wilis_sign_keygen, wilis_sign_message, wilis_signcrypt, wilis_siv_open_nonce,
+    wilis_siv_seal_nonce, wilis_slh_keygen, wilis_totp_at, wilis_unsigncrypt, wilis_verify_message,
+    wilis_version, wilis_zeroize, WILIS_ERR_AUTH_FAILED, WILIS_ERR_BUF_TOO_SMALL,
+    WILIS_ERR_INVALID_ARG, WILIS_OK,
 };
 
 #[test]
@@ -112,7 +115,7 @@ fn ffi_v070_signcrypt_roundtrip_and_tamper_wipe() {
             ),
             WILIS_ERR_BUF_TOO_SMALL
         );
-        assert_eq!(needed, 9894 + pt.len());
+        assert_eq!(needed, 42726 + pt.len());
 
         // Bogus (NULL, >0) rejected with INVALID_ARG
         assert_eq!(
@@ -290,27 +293,7 @@ fn ffi_v070_fpe_mnemonic_and_lz_exports() {
         );
         assert_eq!(&rec[..rec_len], &key);
 
-        // Swap first two words -> checksum mismatch -> AUTH_FAILED + zeroize out
-        let s = String::from_utf8(phr[..phr_len].to_vec()).unwrap();
-        let mut words: Vec<&str> = s.split_whitespace().collect();
-        words.swap(0, 1);
-        let bad_phrase = words.join(" ");
-        rec.fill(0xEE);
-        let rc = wilis_mnemonic_decode(
-            bad_phrase.as_ptr(),
-            bad_phrase.len(),
-            rec.as_mut_ptr(),
-            rec.len(),
-            &mut rec_len,
-        );
-        if rc == WILIS_ERR_AUTH_FAILED {
-            assert!(rec.iter().all(|&b| b == 0));
-        } else {
-            // Only possible if word 0 == word 1 (all 0x77 bytes have identical words!)
-            assert_eq!(rc, WILIS_OK);
-        }
-
-        // Test genuine bad checksum on distinct-byte key
+        // Swap first two words of a distinct-byte key -> deterministic checksum mismatch -> AUTH_FAILED + zeroize out
         let distinct: Vec<u8> = (0u8..32).collect();
         let mut p2_len = 0usize;
         assert_eq!(
@@ -324,6 +307,7 @@ fn ffi_v070_fpe_mnemonic_and_lz_exports() {
         );
         let s2 = String::from_utf8(p2[..p2_len].to_vec()).unwrap();
         let mut w2: Vec<&str> = s2.split_whitespace().collect();
+        assert_ne!(w2[0], w2[1]);
         w2.swap(0, 1);
         let bad2 = w2.join(" ");
         rec.fill(0xDD);
@@ -374,5 +358,143 @@ fn ffi_v070_fpe_mnemonic_and_lz_exports() {
         let mut edlen = 99usize;
         assert_eq!(wilis_lz_decompress(ez.as_ptr(), ezlen, 1024, ptr::null_mut(), 0, &mut edlen), WILIS_OK);
         assert_eq!(edlen, 0);
+    }
+}
+
+#[test]
+fn ffi_v071_siv_nonce_and_sign_message_size_query() {
+    unsafe {
+        // 1. Explicit 24-byte nonce WilisAEAD-SIV exports (randomized IND-CPA + tamper wipe)
+        let key = [0x42u8; 32];
+        let nonce_a = [0x11u8; 24];
+        let nonce_b = [0x22u8; 24];
+        let aad = b"wilis-v071-siv-nonce-aad";
+        let pt = b"misuse-resistant explicit-nonce payload";
+
+        let mut ct_a = vec![0u8; pt.len()];
+        let mut tag_a = [0u8; 64];
+        assert_eq!(
+            wilis_siv_seal_nonce(
+                key.as_ptr(),
+                nonce_a.as_ptr(),
+                aad.as_ptr(),
+                aad.len(),
+                pt.as_ptr(),
+                pt.len(),
+                ct_a.as_mut_ptr(),
+                tag_a.as_mut_ptr(),
+            ),
+            WILIS_OK
+        );
+
+        let mut ct_b = vec![0u8; pt.len()];
+        let mut tag_b = [0u8; 64];
+        assert_eq!(
+            wilis_siv_seal_nonce(
+                key.as_ptr(),
+                nonce_b.as_ptr(),
+                aad.as_ptr(),
+                aad.len(),
+                pt.as_ptr(),
+                pt.len(),
+                ct_b.as_mut_ptr(),
+                tag_b.as_mut_ptr(),
+            ),
+            WILIS_OK
+        );
+        assert_ne!(ct_a, ct_b);
+        assert_ne!(tag_a, tag_b);
+
+        let mut out_pt = vec![0u8; pt.len()];
+        assert_eq!(
+            wilis_siv_open_nonce(
+                key.as_ptr(),
+                nonce_a.as_ptr(),
+                aad.as_ptr(),
+                aad.len(),
+                ct_a.as_ptr(),
+                ct_a.len(),
+                tag_a.as_ptr(),
+                out_pt.as_mut_ptr(),
+            ),
+            WILIS_OK
+        );
+        assert_eq!(out_pt.as_slice(), pt);
+
+        // Wrong nonce MUST fail authentication and wipe pre-filled output buffer
+        out_pt.fill(0xAA);
+        assert_eq!(
+            wilis_siv_open_nonce(
+                key.as_ptr(),
+                nonce_b.as_ptr(),
+                aad.as_ptr(),
+                aad.len(),
+                ct_a.as_ptr(),
+                ct_a.len(),
+                tag_a.as_ptr(),
+                out_pt.as_mut_ptr(),
+            ),
+            WILIS_ERR_AUTH_FAILED
+        );
+        assert!(out_pt.iter().all(|&b| b == 0));
+
+        // 2. wilis_sign_message non-consuming size query MUST return WILIS_ERR_BUF_TOO_SMALL
+        //    and MUST NOT advance the stateful WOTS+ leaf index in sk_inout!
+        let mut pk = [0u8; 101];
+        let mut sk = [0u8; 137];
+        assert_eq!(wilis_sign_keygen(2, pk.as_mut_ptr(), sk.as_mut_ptr()), WILIS_OK);
+        let sk_before = sk;
+
+        let msg = b"v071-non-consuming-sign-query";
+        let mut sig_len = 0usize;
+        assert_eq!(
+            wilis_sign_message(
+                sk.as_mut_ptr(),
+                msg.as_ptr(),
+                msg.len(),
+                ptr::null_mut(),
+                0,
+                &mut sig_len,
+            ),
+            WILIS_ERR_BUF_TOO_SMALL
+        );
+        assert!(sig_len > 0);
+        assert_eq!(sk, sk_before, "NULL size query must not consume a WOTS+ leaf");
+
+        let mut tiny = [0u8; 16];
+        let mut sig_len2 = 0usize;
+        assert_eq!(
+            wilis_sign_message(
+                sk.as_mut_ptr(),
+                msg.as_ptr(),
+                msg.len(),
+                tiny.as_mut_ptr(),
+                tiny.len(),
+                &mut sig_len2,
+            ),
+            WILIS_ERR_BUF_TOO_SMALL
+        );
+        assert_eq!(sig_len2, sig_len);
+        assert_eq!(sk, sk_before, "undersized buffer must not consume a WOTS+ leaf");
+
+        let mut sig = vec![0u8; sig_len];
+        let mut actual_len = 0usize;
+        assert_eq!(
+            wilis_sign_message(
+                sk.as_mut_ptr(),
+                msg.as_ptr(),
+                msg.len(),
+                sig.as_mut_ptr(),
+                sig.len(),
+                &mut actual_len,
+            ),
+            WILIS_OK
+        );
+        assert_eq!(actual_len, sig_len);
+        assert_ne!(sk, sk_before, "successful signing must advance stateful sk_inout");
+        assert_eq!(
+            wilis_verify_message(pk.as_ptr(), msg.as_ptr(), msg.len(), sig.as_ptr(), actual_len),
+            WILIS_OK
+        );
     }
 }

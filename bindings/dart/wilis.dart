@@ -1,4 +1,4 @@
-// Wilis v0.7.0 — Zero-Dependency Dart FFI Bindings (All 33 C-ABI exports)
+// Wilis v0.7.1 — Zero-Dependency Dart FFI Bindings (All 35 C-ABI exports)
 // Uses ONLY dart:ffi, dart:io, dart:typed_data, dart:convert (zero pub.dev packages).
 //
 // Run self-test after `cargo build --release`:
@@ -27,8 +27,8 @@ const int wilisSignMaxSigBytes = 2506;
 
 const int wilisSlhPkBytes = 100;
 const int wilisSlhSkBytes = 164;
-const int wilisSlhSigBytes = 8165;
-const int wilisSigncryptOverhead = 9894;
+const int wilisSlhSigBytes = 40997;
+const int wilisSigncryptOverhead = 42726;
 
 const int wilisOk = 0;
 const int wilisErrInvalidArg = -1;
@@ -63,13 +63,17 @@ class _NativeMem {
   static final _FreeDart _free =
       _crt.lookupFunction<_FreeNative, _FreeDart>('free');
 
-  final List<Pointer<Void>> _allocs = [];
+  final _BufLenD _zeroizeFn;
+  final List<(Pointer<Void>, int)> _allocs = [];
+
+  _NativeMem(this._zeroizeFn);
 
   Pointer<Uint8> allocBytes(int count) {
+    if (count < 0) throw RangeError.value(count, 'count');
     if (count == 0) return nullptr;
     final p = _calloc(count, 1);
     if (p == nullptr) throw StateError('Native allocation failed');
-    _allocs.add(p);
+    _allocs.add((p, count));
     return p.cast<Uint8>();
   }
 
@@ -81,26 +85,30 @@ class _NativeMem {
   }
 
   Pointer<Size> allocSize() {
-    final p = _calloc(1, sizeOf<Size>());
-    _allocs.add(p);
+    final sz = sizeOf<Size>();
+    final p = _calloc(1, sz);
+    if (p == nullptr) throw StateError('Native allocation failed');
+    _allocs.add((p, sz));
     return p.cast<Size>();
   }
 
   Pointer<Uint64> allocU64() {
     final p = _calloc(1, 8);
-    _allocs.add(p);
+    if (p == nullptr) throw StateError('Native allocation failed');
+    _allocs.add((p, 8));
     return p.cast<Uint64>();
   }
 
   void release() {
-    for (final p in _allocs) {
+    for (final (p, len) in _allocs) {
+      if (len > 0) _zeroizeFn(p.cast<Uint8>(), len);
       _free(p);
     }
     _allocs.clear();
   }
 }
 
-// Native C function typedefs (all 33 symbols)
+// Native C function typedefs (all 35 symbols)
 typedef _VersionN = Pointer<Uint8> Function();
 typedef _VersionD = Pointer<Uint8> Function();
 typedef _CtEqN = Int32 Function(Pointer<Uint8>, Pointer<Uint8>, Size);
@@ -117,6 +125,8 @@ typedef _AeadN = Int32 Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>, 
 typedef _AeadD = int Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>, int, Pointer<Uint8>, int, Pointer<Uint8>, Pointer<Uint8>);
 typedef _SivN = Int32 Function(Pointer<Uint8>, Pointer<Uint8>, Size, Pointer<Uint8>, Size, Pointer<Uint8>, Pointer<Uint8>);
 typedef _SivD = int Function(Pointer<Uint8>, Pointer<Uint8>, int, Pointer<Uint8>, int, Pointer<Uint8>, Pointer<Uint8>);
+typedef _SivNonceN = Int32 Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>, Size, Pointer<Uint8>, Size, Pointer<Uint8>, Pointer<Uint8>);
+typedef _SivNonceD = int Function(Pointer<Uint8>, Pointer<Uint8>, Pointer<Uint8>, int, Pointer<Uint8>, int, Pointer<Uint8>, Pointer<Uint8>);
 typedef _KdfN = Int32 Function(Pointer<Uint8>, Size, Pointer<Uint8>, Uint32, Uint32, Pointer<Uint8>);
 typedef _KdfD = int Function(Pointer<Uint8>, int, Pointer<Uint8>, int, int, Pointer<Uint8>);
 typedef _KdfParN = Int32 Function(Pointer<Uint8>, Size, Pointer<Uint8>, Uint32, Uint32, Uint32, Pointer<Uint8>);
@@ -158,6 +168,8 @@ class Wilis {
   late final _AeadD _aeadOpen = _lib.lookupFunction<_AeadN, _AeadD>('wilis_aead_open');
   late final _SivD _sivSeal = _lib.lookupFunction<_SivN, _SivD>('wilis_siv_seal');
   late final _SivD _sivOpen = _lib.lookupFunction<_SivN, _SivD>('wilis_siv_open');
+  late final _SivNonceD _sivSealNonce = _lib.lookupFunction<_SivNonceN, _SivNonceD>('wilis_siv_seal_nonce');
+  late final _SivNonceD _sivOpenNonce = _lib.lookupFunction<_SivNonceN, _SivNonceD>('wilis_siv_open_nonce');
   late final _KdfD _kdfDerive = _lib.lookupFunction<_KdfN, _KdfD>('wilis_kdf_derive');
   late final _KdfParD _kdfParallelDerive = _lib.lookupFunction<_KdfParN, _KdfParD>('wilis_kdf_parallel_derive');
   late final _TwoPtrD _kemKeygen = _lib.lookupFunction<_TwoPtrN, _TwoPtrD>('wilis_kem_keygen');
@@ -196,7 +208,7 @@ class Wilis {
   }
 
   T _withMem<T>(T Function(_NativeMem m) fn) {
-    final m = _NativeMem();
+    final m = _NativeMem(_zeroize);
     try {
       return fn(m);
     } finally {
@@ -248,6 +260,7 @@ class Wilis {
       });
 
   Uint8List randomBytes(int len) => _withMem((m) {
+        if (len < 0) throw RangeError.value(len, 'len');
         if (len == 0) return Uint8List(0);
         final out = m.allocBytes(len);
         _check('random_bytes', _randomBytes(out, len));
@@ -281,6 +294,7 @@ class Wilis {
       });
 
   Uint8List xofDerive(Uint8List label, Uint8List seed, int outLen) => _withMem((m) {
+        if (outLen < 0) throw RangeError.value(outLen, 'outLen');
         final out = m.allocBytes(outLen);
         _check('xof_derive', _xofDerive(m.fromBytes(label), label.length, m.fromBytes(seed), seed.length, out, outLen));
         return outLen == 0 ? Uint8List(0) : Uint8List.fromList(out.asTypedList(outLen));
@@ -320,14 +334,32 @@ class Wilis {
         return ct.isEmpty ? Uint8List(0) : Uint8List.fromList(pt.asTypedList(ct.length));
       });
 
-  Uint8List kdfDerive(Uint8List pass, Uint8List salt, {int memoryBlocks = 16384, int passes = 3}) => _withMem((m) {
+  (Uint8List, Uint8List) sivSealNonce(Uint8List key, Uint8List nonce, Uint8List aad, Uint8List pt) => _withMem((m) {
+        _checkLen('key', key, wilisKeyBytes);
+        _checkLen('nonce', nonce, wilisNonceBytes);
+        final ct = m.allocBytes(pt.length);
+        final tag = m.allocBytes(wilisSivTagBytes);
+        _check('siv_seal_nonce', _sivSealNonce(m.fromBytes(key), m.fromBytes(nonce), m.fromBytes(aad), aad.length, m.fromBytes(pt), pt.length, ct, tag));
+        return (pt.isEmpty ? Uint8List(0) : Uint8List.fromList(ct.asTypedList(pt.length)), Uint8List.fromList(tag.asTypedList(wilisSivTagBytes)));
+      });
+
+  Uint8List sivOpenNonce(Uint8List key, Uint8List nonce, Uint8List aad, Uint8List ct, Uint8List sivTag) => _withMem((m) {
+        _checkLen('key', key, wilisKeyBytes);
+        _checkLen('nonce', nonce, wilisNonceBytes);
+        _checkLen('sivTag', sivTag, wilisSivTagBytes);
+        final pt = m.allocBytes(ct.length);
+        _check('siv_open_nonce', _sivOpenNonce(m.fromBytes(key), m.fromBytes(nonce), m.fromBytes(aad), aad.length, m.fromBytes(ct), ct.length, m.fromBytes(sivTag), pt));
+        return ct.isEmpty ? Uint8List(0) : Uint8List.fromList(pt.asTypedList(ct.length));
+      });
+
+  Uint8List kdfDerive(Uint8List pass, Uint8List salt, {int memoryBlocks = 349520, int passes = 3}) => _withMem((m) {
         _checkLen('salt', salt, wilisSaltBytes);
         final key = m.allocBytes(wilisKeyBytes);
         _check('kdf_derive', _kdfDerive(m.fromBytes(pass), pass.length, m.fromBytes(salt), memoryBlocks, passes, key));
         return Uint8List.fromList(key.asTypedList(wilisKeyBytes));
       });
 
-  Uint8List kdfParallelDerive(Uint8List pass, Uint8List salt, {int memoryBlocks = 16384, int passes = 3, int lanes = 4}) => _withMem((m) {
+  Uint8List kdfParallelDerive(Uint8List pass, Uint8List salt, {int memoryBlocks = 349520, int passes = 3, int lanes = 4}) => _withMem((m) {
         _checkLen('salt', salt, wilisSaltBytes);
         final key = m.allocBytes(wilisKeyBytes);
         _check('kdf_parallel_derive', _kdfParallelDerive(m.fromBytes(pass), pass.length, m.fromBytes(salt), memoryBlocks, passes, lanes, key));
@@ -355,7 +387,7 @@ class Wilis {
         return Uint8List.fromList(ss.asTypedList(wilisKemSsBytes));
       });
 
-  (Uint8List, Uint8List) signKeygen({int height = 4}) => _withMem((m) {
+  (Uint8List, Uint8List) signKeygen({int height = 6}) => _withMem((m) {
         final pk = m.allocBytes(wilisSignPkBytes), sk = m.allocBytes(wilisSignSkBytes);
         _check('sign_keygen', _signKeygen(height, pk, sk));
         return (Uint8List.fromList(pk.asTypedList(wilisSignPkBytes)), Uint8List.fromList(sk.asTypedList(wilisSignSkBytes)));
@@ -415,6 +447,7 @@ class Wilis {
       });
 
   (String, int) totpAt(Uint8List secret, int unixSecs, {int period = 30, int digits = 6}) => _withMem((m) {
+        if (digits < 6 || digits > 8) throw RangeError.range(digits, 6, 8, 'digits');
         final code = m.allocBytes(digits + 1), rem = m.allocU64();
         _check('totp_at', _totpAt(m.fromBytes(secret), secret.length, unixSecs, period, digits, code, digits + 1, rem));
         return (ascii.decode(code.asTypedList(digits)), rem.value);
@@ -451,6 +484,7 @@ class Wilis {
       });
 
   Uint8List lzDecompress(Uint8List compressed, {int maxOut = 64 * 1024 * 1024}) => _withMem((m) {
+        if (maxOut < 0) throw RangeError.value(maxOut, 'maxOut');
         final cp = m.fromBytes(compressed);
         return _callVarOut(m, 'lz_decompress', (o, c, l) => _lzDecompress(cp, compressed.length, maxOut, o, c, l));
       });
@@ -458,12 +492,12 @@ class Wilis {
 
 void main() {
   final w = Wilis();
-  assert(w.version() == '0.7.0');
+  assert(w.version() == '0.7.1');
   final k = w.randomBytes(wilisKeyBytes);
   final n = w.randomBytes(wilisNonceBytes);
   final pt = Uint8List.fromList(utf8.encode('hello dart ffi'));
   final (ct, tag) = w.aeadSeal(k, n, Uint8List(0), pt);
   assert(w.ctEq(w.aeadOpen(k, n, Uint8List(0), ct, tag), pt));
   assert(w.ctEq(w.mnemonicDecode(w.mnemonicEncode(k)), k));
-  stdout.writeln('Wilis Dart FFI OK (v${w.version()}, 33 C-ABI exports)');
+  stdout.writeln('Wilis Dart FFI OK (v${w.version()}, 35 C-ABI exports)');
 }

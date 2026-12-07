@@ -24,10 +24,10 @@ use crate::core::constants::{HASH_BYTES, NONCE_BYTES, SALT_BYTES, TAG_BYTES};
 use crate::error::{Result, WilisError};
 use crate::hash::WilisHash;
 use crate::kdf::KdfParams;
-use crate::kem::{keygen, KemCiphertext, KemPublicKey, KemSecretKey, KEM_CT_BYTES, KEM_PK_BYTES};
+use crate::kem::{keygen, KemCiphertext, KemPublicKey, KemSecretKey, KEM_CT_BYTES};
 use crate::protocols::pake::{
     pake_client_finish, pake_client_start, pake_server_finish, pake_server_respond,
-    PakeClientFinish, PakeClientHello, PakeServerHello,
+    PakeClientFinish, PakeClientHello, PakeServerHello, PAKE_MASKED_PK_BYTES,
 };
 use crate::ratchet::{HandshakeInit, PqMessagePacket, PqRatchetSession, PqRekeyPacket};
 use crate::sign::{SigningKey, VerifyingKey};
@@ -141,11 +141,29 @@ impl PqTcpChannel {
         responder_kem_pk: &KemPublicKey,
         context: &[u8],
     ) -> Result<Self> {
+        Self::connect_with_key_persist(addr, initiator_sign_sk, responder_kem_pk, context, |_| Ok(()))
+    }
+
+    /// Initiates a mutually authenticated PQ TCP connection (`WilisKEM` + `WilisSign`),
+    /// invoking `persist_sk` to durably persist the advanced stateful `SigningKey` leaf
+    /// counter BEFORE transmitting `FRAME_HANDSHAKE` over the network.
+    pub fn connect_with_key_persist<F>(
+        addr: &str,
+        initiator_sign_sk: &mut SigningKey,
+        responder_kem_pk: &KemPublicKey,
+        context: &[u8],
+        persist_sk: F,
+    ) -> Result<Self>
+    where
+        F: FnOnce(&SigningKey) -> Result<()>,
+    {
         let mut stream = TcpStream::connect(addr)?;
         configure_stream(&stream);
 
         let (mut session, init) =
             PqRatchetSession::initiate_handshake(initiator_sign_sk, responder_kem_pk, context)?;
+        // Persist updated stateful WOTS+ leaf index BEFORE a single signature byte hits the wire
+        persist_sk(initiator_sign_sk)?;
         write_frame(&mut stream, FRAME_HANDSHAKE, &init.to_bytes())?;
 
         // Wait for encrypted responder ACK confirming mutual key agreement
@@ -250,7 +268,7 @@ impl PqTcpChannel {
         configure_stream(&stream);
 
         let (ft, m1) = read_frame(&mut stream)?;
-        if ft != FRAME_PAKE_1 || m1.len() != SALT_BYTES + 8 + KEM_PK_BYTES {
+        if ft != FRAME_PAKE_1 || m1.len() != SALT_BYTES + 8 + PAKE_MASKED_PK_BYTES {
             return Err(WilisError::AuthenticationFailed);
         }
         let mut salt = [0u8; SALT_BYTES];
@@ -549,7 +567,36 @@ pub fn send_file_over_tcp(
     responder_kem_pk: &KemPublicKey,
     context: &[u8],
 ) -> Result<SentFileSummary> {
-    let mut ch = PqTcpChannel::connect(addr, initiator_sign_sk, responder_kem_pk, context)?;
+    send_file_over_tcp_persisted(
+        addr,
+        file_path,
+        initiator_sign_sk,
+        responder_kem_pk,
+        context,
+        |_| Ok(()),
+    )
+}
+
+/// Sends a file over a mutually authenticated PQ PKI TCP channel, invoking `persist_sk` to
+/// commit the advanced stateful `SigningKey` to durable storage BEFORE sending the handshake.
+pub fn send_file_over_tcp_persisted<F>(
+    addr: &str,
+    file_path: &Path,
+    initiator_sign_sk: &mut SigningKey,
+    responder_kem_pk: &KemPublicKey,
+    context: &[u8],
+    persist_sk: F,
+) -> Result<SentFileSummary>
+where
+    F: FnOnce(&SigningKey) -> Result<()>,
+{
+    let mut ch = PqTcpChannel::connect_with_key_persist(
+        addr,
+        initiator_sign_sk,
+        responder_kem_pk,
+        context,
+        persist_sk,
+    )?;
     stream_send_file(&mut ch, file_path)
 }
 

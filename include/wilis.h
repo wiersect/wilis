@@ -1,5 +1,5 @@
 /*
- * Wilis v0.7.0 — C99 Foreign Function Interface Header (33 exported functions)
+ * Wilis v0.7.1 — C99 Foreign Function Interface Header (35 exported functions)
  * Standalone zero-dependency post-quantum & symmetric cryptography built on WilisPerm-384.
  */
 
@@ -31,10 +31,15 @@ extern "C" {
 
 #define WILIS_SLH_PK_BYTES         100
 #define WILIS_SLH_SK_BYTES         164
-#define WILIS_SLH_SIG_BYTES        8165
+#define WILIS_SLH_SIG_BYTES        40997
 
-/* WPSC v1 overhead: 4 magic + 1 ver + 1668 kem_ct + 24 nonce + 8165 slh_sig + 32 tag */
-#define WILIS_SIGNCRYPT_OVERHEAD   9894
+/* WPSC v1 overhead: 4 magic + 1 ver + 1668 kem_ct + 24 nonce + 40997 slh_sig + 32 tag */
+#define WILIS_SIGNCRYPT_OVERHEAD   42726
+
+/* Canonical KDF Interactive & Stateful Signature defaults */
+#define WILIS_KDF_INTERACTIVE_BLOCKS 349520U
+#define WILIS_KDF_INTERACTIVE_PASSES 3U
+#define WILIS_SIGN_DEFAULT_HEIGHT    6U
 
 #define WILIS_OK                   0
 #define WILIS_ERR_INVALID_ARG      (-1)
@@ -135,6 +140,28 @@ int32_t wilis_siv_seal(
 
 int32_t wilis_siv_open(
     const uint8_t key_32[WILIS_KEY_BYTES],
+    const uint8_t *aad,
+    size_t aad_len,
+    const uint8_t *ct,
+    size_t ct_len,
+    const uint8_t siv_tag_64[WILIS_SIV_TAG_BYTES],
+    uint8_t *pt_out
+);
+
+int32_t wilis_siv_seal_nonce(
+    const uint8_t key_32[WILIS_KEY_BYTES],
+    const uint8_t nonce_24[WILIS_NONCE_BYTES],
+    const uint8_t *aad,
+    size_t aad_len,
+    const uint8_t *pt,
+    size_t pt_len,
+    uint8_t *ct_out,
+    uint8_t siv_tag_64_out[WILIS_SIV_TAG_BYTES]
+);
+
+int32_t wilis_siv_open_nonce(
+    const uint8_t key_32[WILIS_KEY_BYTES],
+    const uint8_t nonce_24[WILIS_NONCE_BYTES],
     const uint8_t *aad,
     size_t aad_len,
     const uint8_t *ct,

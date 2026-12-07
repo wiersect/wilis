@@ -2,6 +2,31 @@
 
 All notable changes to **Wilis** are documented in this file.
 
+## [0.7.1] - 2026-12-07
+
+### Comprehensive Security Audit Remediation & Polyglot Binding Hardening (21 Findings Resolved)
+Preserves **zero external Rust dependencies** (`[dependencies]` empty), **zero external dependencies across all 16 language bindings**, and **100% compatibility with all locked Known-Answer Test Vectors** (`WilisPerm-384`, `WilisHash-256`, `WilisXOF`, `WilisMAC`, `WilisAEAD`, `WilisKDF` v2/v3, `WilisKEM`, `WilisSign`, `WILS` v1/v2, `WPKE` v1/v2, `WDIR` v1/v2, `WRAT` v1, `WRST` v1).
+
+- **Stateless `WilisSLH` Upgraded to Full 64-Bit Hypertree (`sign/stateless.rs`, `kem/signcrypt.rs`)**:
+  - Replaced the 8-bit (`256`-instance) hypertree and 32-bit address truncation with a NIST FIPS 205-class 64-bit hypertree (`HT_LAYERS = 16`, `SUBTREE_HEIGHT = 4`, `H = 64` -> $2^{64}$ FORS instances; `FORS_TREES = 16`, `FORS_HEIGHT = 8`), collision-free 64-bit subtree addressing, and `SLH_SIG_BYTES = 40_997` (`WILIS_SIGNCRYPT_OVERHEAD = 42_726`) while keeping `SLH_PK_BYTES = 100` and `SLH_SK_BYTES = 164` unchanged.
+- **Eliminated `WilisPAKE` Offline Dictionary & Server Password Oracle (`protocols/pake.rs`, `net/channel.rs`)**:
+  - Replaced plaintext `WKP1` header XOR masking with headerless rejection-sampled uniform `u32` smearing (`PAKE_MASKED_PK_BYTES = 3_104`) and infallible branchless division-free Barrett unmasking (`ct_mod_q_u32`), removing both the passive offline distinguisher and the server-side `Err` password oracle.
+- **Pre-Transmission Stateful Signing Key Persistence in `WilisNet` (`net/channel.rs`, `net/mod.rs`, `cli/extra_cmd.rs`)**:
+  - Added `PqTcpChannel::connect_with_key_persist` and `send_file_over_tcp_persisted` so stateful WOTS+ leaf advancement is durably persisted BEFORE handshake bytes hit the TCP socket, preventing catastrophic WOTS+ one-time key reuse on crash or abort.
+- **Malicious-Dealer Proof in `WilisVSS` & Threshold Enforcement (`protocols/vss.rs`)**:
+  - Added a 16-round Fiat-Shamir non-interactive degree-$\le(K-1)$ polynomial consistency proof over $\mathrm{GF}(2^8)$ verified inside `vss_verify_share` (soundness $> 1 - 2^{-127.9}$, information-theoretically hiding $P(0)$) and enforced `shares.len() >= threshold` in `vss_combine`.
+- **Resilient `PqRatchetSession` Messaging & Persistent KDF Preservation (`ratchet/pq_session.rs`, `ratchet/persist.rs`, `ratchet/mod.rs`, `cli/extra_cmd.rs`)**:
+  - Added a bounded previous-epoch (`epoch - 1`) receive window and deterministic simultaneous-rekey glare resolution (`WPQS` v1/v2 backward-compatible state encoding), added `open_pq_session_with_params`/`load_pq_session_with_params` so `High`/`Paranoid` KDF tiers are never silently downgraded, and wrote CLI outputs BEFORE committing updated ratchet state.
+- **Archive, Protocol, Stego, Audit & Core Utility Fixes (`archive/stream_dir.rs`, `protocols/totp.rs`, `utils/stego.rs`, `utils/memlock.rs`, `audit/avalanche.rs`, `vault/deniable.rs`, `hash/tree_hash.rs`, `core/simd.rs`)**:
+  - Fixed `WDIR` v2 staging path collision (e.g., `backup.d`), banned `/tmp` fallback, shredded temporary staging files, and added read-only dry-run validation + rollback cleanup on `decrypt_directory_v2_*`.
+  - Fixed RFC 4226 §5.4 `0x0F` dynamic truncation mask in `WilisTOTP` and hardened RFC 4648 `decode_base32` against mid-string `=`, invalid quantum lengths, and non-zero pad bits.
+  - Hardened `WilisStego` BMP header parsing (strict DIB checks, active pixel scanline layout skipping 4-byte row padding) and replaced dense `O(N)` permutation allocation with `O(needed_bits)` sparse Fisher-Yates.
+  - Fixed 32-bit Linux `struct rlimit` ABI (`c_ulong`), upgraded `audit/avalanche.rs` to multi-state SAC and full Webster-Tavares $6 \times \binom{384}{2}$ BIC, added deterministic passphrase-derived jittered hidden volume offsets in `vault/deniable.rs`, and wired production 4-way SIMD (`permute_4x` with `not(miri)` guards) into `hash/tree_hash.rs`.
+- **C-ABI v0.7.1 (33 → 35 Exports), CLI Hardening & All 16 Language Bindings (`ffi/c_api.rs`, `include/`, `cli/`, `main.rs`, `bindings/`)**:
+  - Added `wilis_siv_seal_nonce` and `wilis_siv_open_nonce`, non-consuming size queries in `wilis_sign_message`, `O(1)` size queries in `wilis_signcrypt`, and exported `WILIS_KDF_INTERACTIVE_BLOCKS`/`WILIS_SIGN_DEFAULT_HEIGHT`.
+  - Hardened CLI keygen overwrite guards, same-file checks, `64 MiB` WILS/WPKE/WSIG v1 read bounds, `--pass-prompt` for `hidden`/`send`/`recv`, strict subcommand flag validation, `ZeroizeStr` RAII fields on `Command`, and `argv` zeroization in `main.rs`.
+  - Fixed all 16 bindings: Bun/Deno fixed-length & empty-buffer pointer safety, Kotlin JVM default-package compilation + self-test, unified `349,520`-block KDF & `height=6` defaults, strict `6..=8` TOTP digits & null/bounds checks, LuaJIT `zeroize` cdata enforcement, Java 32/64-bit `SIZE_T` adaptation + native buffer zeroization (Java, Dart, PHP, Ruby, LuaJIT, Zig), Node.js ESM validation + expanded error-checked N-API addon, and hardened CI/Release dependency & version-tag checks (`tests/v071_audit_regressions.rs`).
+
 ## [0.7.0] - 2026-11-25
 
 ### Polyglot SDK Release — 33-Function C-ABI & 16 Zero-Dependency Language Bindings

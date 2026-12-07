@@ -29,7 +29,7 @@ jobs:
       - name: Verify zero external dependencies
         shell: bash
         run: |
-          if awk '/^\[dependencies\]/{in_dep=1; next} /^\[/{in_dep=0} in_dep && /^[a-zA-Z0-9_-]+[[:space:]]*=/{print; found=1} END{exit found}' Cargo.toml; then
+          if awk '/^\[(.*\.)?(dev-|build-)?dependencies(\..*)?\]/{in_dep=1; next} /^\[/{in_dep=0} in_dep && /^[a-zA-Z0-9_-]+[[:space:]]*=/{print; found=1} END{exit found}' Cargo.toml; then
             echo "Verified: 0 external crate dependencies."
           else
             echo "Error: External crate dependencies are forbidden in Wilis!"
@@ -53,7 +53,7 @@ jobs:
             ./target/release/wilis bench
           fi
 
-      - name: Verify C99 FFI header (all 33 exports, -Wall -Wextra -Werror)
+      - name: Verify C99 FFI header (all 35 exports, -Wall -Wextra -Werror)
         if: runner.os != 'Windows'
         shell: bash
         run: |
@@ -63,7 +63,7 @@ jobs:
           #include <string.h>
           #include "wilis.h"
           int main(void) {
-              assert(strcmp(wilis_version(), "0.7.0") == 0);
+              assert(strcmp(wilis_version(), "0.7.1") == 0);
               uint8_t pk[WILIS_KEM_PK_BYTES], sk[WILIS_KEM_SK_BYTES];
               uint8_t ct[WILIS_KEM_CT_BYTES], ss1[WILIS_KEM_SS_BYTES], ss2[WILIS_KEM_SS_BYTES];
               assert(wilis_kem_keygen(pk, sk) == WILIS_OK);
@@ -76,21 +76,26 @@ jobs:
               uint8_t kdf_out[WILIS_KEY_BYTES];
               assert(wilis_kdf_parallel_derive((const uint8_t *)"pw", 2, salt, 128, 2, 2, kdf_out) == WILIS_OK);
 
-              const uint8_t msg[] = "wilis-v0.7.0-c99-full";
+              const uint8_t msg[] = "wilis-v0.7.1-c99-full";
               uint8_t siv_ct[sizeof(msg)], siv_pt[sizeof(msg)], siv_tag[WILIS_SIV_TAG_BYTES];
               assert(wilis_siv_seal(key, NULL, 0, msg, sizeof(msg), siv_ct, siv_tag) == WILIS_OK);
               assert(wilis_siv_open(key, NULL, 0, siv_ct, sizeof(msg), siv_tag, siv_pt) == WILIS_OK);
               assert(wilis_ct_eq(msg, siv_pt, sizeof(msg)) == 1);
+              uint8_t siv_nct[sizeof(msg)], siv_npt[sizeof(msg)], siv_ntag[WILIS_SIV_TAG_BYTES];
+              assert(wilis_siv_seal_nonce(key, salt, NULL, 0, msg, sizeof(msg), siv_nct, siv_ntag) == WILIS_OK);
+              assert(wilis_siv_open_nonce(key, salt, NULL, 0, siv_nct, sizeof(msg), siv_ntag, siv_npt) == WILIS_OK);
+              assert(wilis_ct_eq(msg, siv_npt, sizeof(msg)) == 1);
 
               uint8_t th[WILIS_HASH_BYTES];
               assert(wilis_tree_hash_256(msg, sizeof(msg), th) == WILIS_OK);
 
-              uint8_t lpk[WILIS_SLH_PK_BYTES], lsk[WILIS_SLH_SK_BYTES], lsig[WILIS_SLH_SIG_BYTES];
+              uint8_t lpk[WILIS_SLH_PK_BYTES], lsk[WILIS_SLH_SK_BYTES];
+              static uint8_t lsig[WILIS_SLH_SIG_BYTES];
               assert(wilis_slh_keygen(lpk, lsk) == WILIS_OK);
               assert(wilis_slh_sign(lsk, msg, sizeof(msg), lsig) == WILIS_OK);
               assert(wilis_slh_verify(lpk, msg, sizeof(msg), lsig) == WILIS_OK);
 
-              uint8_t wpsc[WILIS_SIGNCRYPT_OVERHEAD + sizeof(msg)];
+              static uint8_t wpsc[WILIS_SIGNCRYPT_OVERHEAD + sizeof(msg)];
               size_t wpsc_len = 0, out_pt_len = 0;
               assert(wilis_signcrypt(lsk, pk, NULL, 0, msg, sizeof(msg), wpsc, sizeof(wpsc), &wpsc_len) == WILIS_OK);
               uint8_t out_pt[sizeof(msg)];
@@ -138,7 +143,7 @@ jobs:
           #include <iostream>
           #include "wilis.hpp"
           int main() {
-              assert(wilis::version() == "0.7.0");
+              assert(wilis::version() == "0.7.1");
               auto key_v = wilis::random_bytes(WILIS_KEY_BYTES);
               wilis::Key key{};
               std::copy(key_v.begin(), key_v.end(), key.begin());
@@ -146,6 +151,8 @@ jobs:
               wilis::Bytes pt = {'h','e','l','l','o',' ','c','+','+','1','7'};
               auto [ct, tag] = wilis::aead_seal(key, nonce, {}, pt);
               assert(wilis::ct_eq(wilis::aead_open(key, nonce, {}, ct, tag), pt));
+              auto [sn_ct, sn_tag] = wilis::siv_seal_nonce(key, nonce, {}, pt);
+              assert(wilis::ct_eq(wilis::siv_open_nonce(key, nonce, {}, sn_ct, sn_tag), pt));
               auto [kpk, ksk] = wilis::kem_keygen();
               auto [slh_pk, slh_sk] = wilis::slh_keygen();
               auto pkt = wilis::signcrypt(slh_sk, kpk, {}, pt);
@@ -165,7 +172,7 @@ jobs:
           c++ -std=c++17 -Wall -Wextra -Werror -Iinclude /tmp/wilis_ci_cpp17.cpp -Ltarget/release -lwilis -Wl,-rpath,"$PWD/target/release" -o /tmp/wilis_ci_cpp17
           /tmp/wilis_ci_cpp17
 
-      - name: Verify Python 3 binding (all 33 C-ABI exports)
+      - name: Verify Python 3 binding (all 35 C-ABI exports)
         shell: bash
         run: |
           if command -v python3 >/dev/null 2>&1; then
@@ -174,7 +181,7 @@ jobs:
             python -B bindings/python/wilis_py.py
           fi
 
-      - name: Verify Go cgo binding (all 33 C-ABI exports)
+      - name: Verify Go cgo binding (all 35 C-ABI exports)
         if: runner.os != 'Windows'
         shell: bash
         run: |
@@ -189,7 +196,7 @@ jobs:
             node bindings/node/test.mjs
           fi
 
-      - name: Verify Ruby stdlib Fiddle binding (all 33 C-ABI exports)
+      - name: Verify Ruby stdlib Fiddle binding (all 35 C-ABI exports)
         if: runner.os != 'Windows'
         shell: bash
         run: |
@@ -197,7 +204,7 @@ jobs:
             ruby bindings/ruby/wilis.rb
           fi
 
-      - name: Verify PHP 8+ FFI binding (all 33 C-ABI exports)
+      - name: Verify PHP 8+ FFI binding (all 35 C-ABI exports)
         if: runner.os == 'Linux'
         shell: bash
         run: |

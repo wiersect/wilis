@@ -26,10 +26,10 @@ pub fn run_split_key(secret_hex: &str, total: u8, threshold: u8) -> Result<()> {
 }
 
 /// Reconstructs the original hex secret key from `K` or more share tokens.
-pub fn run_combine_key(share_tokens: &[String]) -> Result<()> {
+pub fn run_combine_key<S: AsRef<str>>(share_tokens: &[S]) -> Result<()> {
     let mut shares = Vec::with_capacity(share_tokens.len());
     for token in share_tokens {
-        shares.push(Share::decode_string(token)?);
+        shares.push(Share::decode_string(token.as_ref())?);
     }
 
     let mut recovered = combine_shares(&shares)?;

@@ -1,11 +1,9 @@
-// Wilis v0.7.0 — Idiomatic Kotlin JVM Bindings (All 33 C-ABI exports via Java 22+ Panama FFM)
+// Wilis v0.7.1 — Idiomatic Kotlin JVM Bindings (All 35 C-ABI exports via Java 22+ Panama FFM)
 //
-// Compile alongside bindings/java/Wilis.java:
+// Compile alongside bindings/java/Wilis.java (both in default package for direct JVM interop):
 //   javac --release 22 bindings/java/Wilis.java
 //   kotlinc -cp bindings/java bindings/kotlin/Wilis.kt -d build/
 //   kotlin -J--enable-native-access=ALL-UNNAMED -cp bindings/java:build/ WilisKt
-
-package wilis
 
 data class TotpCode(val code: String, val remainingSeconds: Long)
 
@@ -57,13 +55,21 @@ object WilisCrypto {
     fun sivOpen(key: ByteArray, aad: ByteArray, ciphertext: ByteArray, sivTag: ByteArray): ByteArray =
         Wilis.sivOpen(key, aad, ciphertext, sivTag)
 
-    fun kdfDerive(password: ByteArray, salt: ByteArray, memoryBlocks: Int = 16384, passes: Int = 3): ByteArray =
+    fun sivSealNonce(key: ByteArray, nonce: ByteArray, aad: ByteArray, plaintext: ByteArray): Pair<ByteArray, ByteArray> {
+        val r = Wilis.sivSealNonce(key, nonce, aad, plaintext)
+        return r.first() to r.second()
+    }
+
+    fun sivOpenNonce(key: ByteArray, nonce: ByteArray, aad: ByteArray, ciphertext: ByteArray, sivTag: ByteArray): ByteArray =
+        Wilis.sivOpenNonce(key, nonce, aad, ciphertext, sivTag)
+
+    fun kdfDerive(password: ByteArray, salt: ByteArray, memoryBlocks: Int = 349520, passes: Int = 3): ByteArray =
         Wilis.kdfDerive(password, salt, memoryBlocks, passes)
 
     fun kdfParallelDerive(
         password: ByteArray,
         salt: ByteArray,
-        memoryBlocks: Int = 16384,
+        memoryBlocks: Int = 349520,
         passes: Int = 3,
         lanes: Int = 4,
     ): ByteArray = Wilis.kdfParallelDerive(password, salt, memoryBlocks, passes, lanes)
@@ -72,7 +78,7 @@ object WilisCrypto {
     fun kemEncapsulate(pk: ByteArray): Pair<ByteArray, ByteArray> = Wilis.kemEncapsulate(pk).let { it.first() to it.second() }
     fun kemDecapsulate(sk: ByteArray, ct: ByteArray): ByteArray = Wilis.kemDecapsulate(sk, ct)
 
-    fun signKeygen(height: Int = 4): Pair<ByteArray, ByteArray> = Wilis.signKeygen(height).let { it.first() to it.second() }
+    fun signKeygen(height: Int = 6): Pair<ByteArray, ByteArray> = Wilis.signKeygen(height).let { it.first() to it.second() }
     fun signMessage(sk: ByteArray, msg: ByteArray): Pair<ByteArray, ByteArray> =
         Wilis.signMessage(sk, msg).let { it.first() to it.second() }
     fun verifyMessage(pk: ByteArray, msg: ByteArray, sig: ByteArray): Boolean = Wilis.verifyMessage(pk, msg, sig)
@@ -100,4 +106,20 @@ object WilisCrypto {
     fun lzCompress(data: ByteArray): ByteArray = Wilis.lzCompress(data)
     fun lzDecompress(compressed: ByteArray, maxOut: Long = 64L * 1024L * 1024L): ByteArray =
         Wilis.lzDecompress(compressed, maxOut)
+}
+
+fun main() {
+    val ver = WilisCrypto.version()
+    check(ver == "0.7.1") { "unexpected version: $ver" }
+    val key = WilisCrypto.randomBytes(WilisCrypto.KEY_BYTES)
+    val nonce = WilisCrypto.randomBytes(WilisCrypto.NONCE_BYTES)
+    val pt = "hello kotlin jvm".toByteArray(Charsets.UTF_8)
+    val (ct, tag) = WilisCrypto.aeadSeal(key, nonce, "aad".toByteArray(), pt)
+    check(WilisCrypto.ctEq(pt, WilisCrypto.aeadOpen(key, nonce, "aad".toByteArray(), ct, tag)))
+    val (pk, sk) = WilisCrypto.kemKeygen()
+    val (kct, ss1) = WilisCrypto.kemEncapsulate(pk)
+    check(WilisCrypto.ctEq(ss1, WilisCrypto.kemDecapsulate(sk, kct)))
+    check(WilisCrypto.ctEq(key, WilisCrypto.mnemonicDecode(WilisCrypto.mnemonicEncode(key))))
+    WilisCrypto.zeroize(key)
+    println("Wilis Kotlin JVM OK (v$ver, 35 C-ABI exports)")
 }

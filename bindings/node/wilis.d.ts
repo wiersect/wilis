@@ -1,3 +1,5 @@
+// Wilis v0.7.1 — TypeScript declarations for WilisClient
+
 export interface PassgenOptions {
   words?: number;
   length?: number;

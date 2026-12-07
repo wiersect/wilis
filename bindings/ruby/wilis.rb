@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-# Wilis v0.7.0 — Zero-Dependency Ruby Bindings via stdlib Fiddle (All 33 C-ABI exports)
+# Wilis v0.7.1 — Zero-Dependency Ruby Bindings via stdlib Fiddle (All 35 C-ABI exports)
 #
 # Run self-test after `cargo build --release`:
 #   ruby bindings/ruby/wilis.rb
@@ -27,8 +27,8 @@ module Wilis
 
   SLH_PK_BYTES = 100
   SLH_SK_BYTES = 164
-  SLH_SIG_BYTES = 8165
-  SIGNCRYPT_OVERHEAD = 9894
+  SLH_SIG_BYTES = 40_997
+  SIGNCRYPT_OVERHEAD = 42_726
 
   OK = 0
   ERR_INVALID_ARG = -1
@@ -77,6 +77,8 @@ module Wilis
         aead_open: fn("wilis_aead_open", [PTR, PTR, PTR, SZ, PTR, SZ, PTR, PTR], I32),
         siv_seal: fn("wilis_siv_seal", [PTR, PTR, SZ, PTR, SZ, PTR, PTR], I32),
         siv_open: fn("wilis_siv_open", [PTR, PTR, SZ, PTR, SZ, PTR, PTR], I32),
+        siv_seal_nonce: fn("wilis_siv_seal_nonce", [PTR, PTR, PTR, SZ, PTR, SZ, PTR, PTR], I32),
+        siv_open_nonce: fn("wilis_siv_open_nonce", [PTR, PTR, PTR, SZ, PTR, SZ, PTR, PTR], I32),
         kdf_derive: fn("wilis_kdf_derive", [PTR, SZ, PTR, U32, U32, PTR], I32),
         kdf_parallel_derive: fn("wilis_kdf_parallel_derive", [PTR, SZ, PTR, U32, U32, U32, PTR], I32),
         kem_keygen: fn("wilis_kem_keygen", [PTR, PTR], I32),
@@ -142,11 +144,14 @@ module Wilis
     end
 
     def random_bytes(len)
+      raise ArgumentError, "len must be non-negative" if len < 0
       return "".b if len.zero?
 
       out = alloc(len)
       check("random_bytes", @fns[:random_bytes].call(out, len))
       out.to_str(len)
+    ensure
+      wipe_ptr(out, len)
     end
 
     def hash_256(data)
@@ -177,14 +182,20 @@ module Wilis
       out = alloc(KEY_BYTES)
       check("subkey_derive", @fns[:subkey_derive].call(in_ptr(master_key), in_ptr(context), context.bytesize, out))
       out.to_str(KEY_BYTES)
+    ensure
+      wipe_ptr(out, KEY_BYTES)
     end
 
     def xof_derive(label, seed, out_len)
+      raise ArgumentError, "out_len must be non-negative" if out_len < 0
+
       label = label.b
       seed = seed.b
       out = out_len.zero? ? Fiddle::NULL : alloc(out_len)
       check("xof_derive", @fns[:xof_derive].call(in_ptr(label), label.bytesize, in_ptr(seed), seed.bytesize, out, out_len))
       out_len.zero? ? "".b : out.to_str(out_len)
+    ensure
+      wipe_ptr(out, out_len)
     end
 
     def aead_seal(key, nonce, aad, pt)
@@ -207,6 +218,8 @@ module Wilis
       pt = ct.empty? ? Fiddle::NULL : alloc(ct.bytesize)
       check("aead_open", @fns[:aead_open].call(in_ptr(key), in_ptr(nonce), in_ptr(aad), aad.bytesize, in_ptr(ct), ct.bytesize, in_ptr(tag), pt))
       ct.empty? ? "".b : pt.to_str(ct.bytesize)
+    ensure
+      wipe_ptr(pt, ct ? ct.bytesize : 0)
     end
 
     def siv_seal(key, aad, pt)
@@ -227,22 +240,52 @@ module Wilis
       pt = ct.empty? ? Fiddle::NULL : alloc(ct.bytesize)
       check("siv_open", @fns[:siv_open].call(in_ptr(key), in_ptr(aad), aad.bytesize, in_ptr(ct), ct.bytesize, in_ptr(siv_tag), pt))
       ct.empty? ? "".b : pt.to_str(ct.bytesize)
+    ensure
+      wipe_ptr(pt, ct ? ct.bytesize : 0)
     end
 
-    def kdf_derive(password, salt, memory_blocks: 16_384, passes: 3)
+    def siv_seal_nonce(key, nonce, aad, pt)
+      key = check_len("key", key, KEY_BYTES)
+      nonce = check_len("nonce", nonce, NONCE_BYTES)
+      aad = aad.b
+      pt = pt.b
+      ct = pt.empty? ? Fiddle::NULL : alloc(pt.bytesize)
+      tag = alloc(SIV_TAG_BYTES)
+      check("siv_seal_nonce", @fns[:siv_seal_nonce].call(in_ptr(key), in_ptr(nonce), in_ptr(aad), aad.bytesize, in_ptr(pt), pt.bytesize, ct, tag))
+      [pt.empty? ? "".b : ct.to_str(pt.bytesize), tag.to_str(SIV_TAG_BYTES)]
+    end
+
+    def siv_open_nonce(key, nonce, aad, ct, siv_tag)
+      key = check_len("key", key, KEY_BYTES)
+      nonce = check_len("nonce", nonce, NONCE_BYTES)
+      siv_tag = check_len("siv_tag", siv_tag, SIV_TAG_BYTES)
+      aad = aad.b
+      ct = ct.b
+      pt = ct.empty? ? Fiddle::NULL : alloc(ct.bytesize)
+      check("siv_open_nonce", @fns[:siv_open_nonce].call(in_ptr(key), in_ptr(nonce), in_ptr(aad), aad.bytesize, in_ptr(ct), ct.bytesize, in_ptr(siv_tag), pt))
+      ct.empty? ? "".b : pt.to_str(ct.bytesize)
+    ensure
+      wipe_ptr(pt, ct ? ct.bytesize : 0)
+    end
+
+    def kdf_derive(password, salt, memory_blocks: 349_520, passes: 3)
       password = password.b
       salt = check_len("salt", salt, SALT_BYTES)
       key = alloc(KEY_BYTES)
       check("kdf_derive", @fns[:kdf_derive].call(in_ptr(password), password.bytesize, in_ptr(salt), memory_blocks, passes, key))
       key.to_str(KEY_BYTES)
+    ensure
+      wipe_ptr(key, KEY_BYTES)
     end
 
-    def kdf_parallel_derive(password, salt, memory_blocks: 16_384, passes: 3, lanes: 4)
+    def kdf_parallel_derive(password, salt, memory_blocks: 349_520, passes: 3, lanes: 4)
       password = password.b
       salt = check_len("salt", salt, SALT_BYTES)
       key = alloc(KEY_BYTES)
       check("kdf_parallel_derive", @fns[:kdf_parallel_derive].call(in_ptr(password), password.bytesize, in_ptr(salt), memory_blocks, passes, lanes, key))
       key.to_str(KEY_BYTES)
+    ensure
+      wipe_ptr(key, KEY_BYTES)
     end
 
     def kem_keygen
@@ -250,6 +293,8 @@ module Wilis
       sk = alloc(KEM_SK_BYTES)
       check("kem_keygen", @fns[:kem_keygen].call(pk, sk))
       [pk.to_str(KEM_PK_BYTES), sk.to_str(KEM_SK_BYTES)]
+    ensure
+      wipe_ptr(sk, KEM_SK_BYTES)
     end
 
     def kem_encapsulate(pk)
@@ -258,6 +303,8 @@ module Wilis
       ss = alloc(KEM_SS_BYTES)
       check("kem_encapsulate", @fns[:kem_encapsulate].call(in_ptr(pk), ct, ss))
       [ct.to_str(KEM_CT_BYTES), ss.to_str(KEM_SS_BYTES)]
+    ensure
+      wipe_ptr(ss, KEM_SS_BYTES)
     end
 
     def kem_decapsulate(sk, ct)
@@ -266,13 +313,17 @@ module Wilis
       ss = alloc(KEM_SS_BYTES)
       check("kem_decapsulate", @fns[:kem_decapsulate].call(in_ptr(sk), in_ptr(ct), ss))
       ss.to_str(KEM_SS_BYTES)
+    ensure
+      wipe_ptr(ss, KEM_SS_BYTES)
     end
 
-    def sign_keygen(height = 4)
+    def sign_keygen(height = 6)
       pk = alloc(SIGN_PK_BYTES)
       sk = alloc(SIGN_SK_BYTES)
       check("sign_keygen", @fns[:sign_keygen].call(height, pk, sk))
       [pk.to_str(SIGN_PK_BYTES), sk.to_str(SIGN_SK_BYTES)]
+    ensure
+      wipe_ptr(sk, SIGN_SK_BYTES)
     end
 
     def sign_message(sk, msg)
@@ -285,6 +336,8 @@ module Wilis
       check("sign_message", @fns[:sign_message].call(sk_buf, in_ptr(msg), msg.bytesize, sig, SIGN_MAX_SIG_BYTES, len_buf))
       sig_len = len_buf.to_str(Fiddle::SIZEOF_SIZE_T).unpack1(SIZE_PACK)
       [sig.to_str(sig_len), sk_buf.to_str(SIGN_SK_BYTES)]
+    ensure
+      wipe_ptr(sk_buf, SIGN_SK_BYTES)
     end
 
     def verify_message(pk, msg, sig)
@@ -304,6 +357,8 @@ module Wilis
       sk = alloc(SLH_SK_BYTES)
       check("slh_keygen", @fns[:slh_keygen].call(pk, sk))
       [pk.to_str(SLH_PK_BYTES), sk.to_str(SLH_SK_BYTES)]
+    ensure
+      wipe_ptr(sk, SLH_SK_BYTES)
     end
 
     def slh_sign(sk, msg)
@@ -347,11 +402,15 @@ module Wilis
     end
 
     def totp_at(secret, unix_secs, period: 30, digits: 6)
+      raise ArgumentError, "digits must be in 6..8" unless digits.is_a?(Integer) && (6..8).cover?(digits)
+
       secret = secret.b
       code = alloc(digits + 1)
       rem = alloc(8)
       check("totp_at", @fns[:totp_at].call(in_ptr(secret), secret.bytesize, unix_secs, period, digits, code, digits + 1, rem))
       [code.to_str(digits).force_encoding(Encoding::US_ASCII), rem.to_str(8).unpack1("Q")]
+    ensure
+      wipe_ptr(code, digits + 1) if defined?(code) && code
     end
 
     def fpe_encrypt(key, tweak, alphabet, plaintext)
@@ -399,6 +458,8 @@ module Wilis
     end
 
     def lz_decompress(compressed, max_out: 64 * 1024 * 1024)
+      raise ArgumentError, "max_out must be non-negative" if max_out < 0
+
       compressed = compressed.b
       call_var_out("lz_decompress") do |o, cap, len_buf|
         @fns[:lz_decompress].call(in_ptr(compressed), compressed.bytesize, max_out, o, cap, len_buf)
@@ -413,6 +474,10 @@ module Wilis
 
     def alloc(size)
       Fiddle::Pointer.malloc(size, Fiddle::RUBY_FREE)
+    end
+
+    def wipe_ptr(ptr, size)
+      @fns[:zeroize].call(ptr, size) if ptr && !ptr.null? && size && size > 0
     end
 
     def in_ptr(str)
@@ -445,6 +510,8 @@ module Wilis
       check(op, rc)
       actual = len_buf.to_str(Fiddle::SIZEOF_SIZE_T).unpack1(SIZE_PACK)
       out.to_str(actual)
+    ensure
+      wipe_ptr(out, needed) if defined?(out) && out
     end
   end
 end
@@ -452,7 +519,7 @@ end
 if __FILE__ == $PROGRAM_NAME
   w = Wilis::Client.new
   ver = w.version
-  raise "unexpected version: #{ver}" unless ver == "0.7.0"
+  raise "unexpected version: #{ver}" unless ver == "0.7.1"
 
   key = w.random_bytes(Wilis::KEY_BYTES)
   nonce = w.random_bytes(Wilis::NONCE_BYTES)
@@ -468,6 +535,9 @@ if __FILE__ == $PROGRAM_NAME
 
   sct, stag = w.siv_seal(key, "aad", "hello siv")
   raise "siv" unless w.ct_eq(w.siv_open(key, "aad", sct, stag), "hello siv")
+
+  snct, sntag = w.siv_seal_nonce(key, nonce, "aad", "hello siv nonce")
+  raise "siv_nonce" unless w.ct_eq(w.siv_open_nonce(key, nonce, "aad", snct, sntag), "hello siv nonce")
 
   raise "kdf" unless w.kdf_derive("pw", salt, memory_blocks: 64, passes: 2).bytesize == 32
   raise "kdfp" unless w.kdf_parallel_derive("pw", salt, memory_blocks: 128, passes: 2, lanes: 2).bytesize == 32
@@ -503,5 +573,5 @@ if __FILE__ == $PROGRAM_NAME
   w.zeroize(wiped)
   raise "zeroize" unless wiped == ("\x00".b * wiped.bytesize)
 
-  puts "Wilis Ruby Fiddle OK (v#{ver}, ALL 33/33 C-ABI functions)"
+  puts "Wilis Ruby Fiddle OK (v#{ver}, ALL 35/35 C-ABI functions)"
 end

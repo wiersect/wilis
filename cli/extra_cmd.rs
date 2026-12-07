@@ -1,4 +1,4 @@
-//! CLI handlers for Wilis v0.6.0 commands:
+//! CLI handlers for Wilis v0.7.1 commands:
 //! `shred`, `passgen`, `completions`, `mnemonic`, `key-protect`/`key-unlock`,
 //! `keyring`, `stego`, `hidden`, `slh-keygen`/`slh-sign`/`slh-verify`,
 //! `send`/`recv` (WilisNet PQ TCP), and persistent `ratchet`.
@@ -16,10 +16,12 @@ use crate::error::{Result, WilisError};
 use crate::hash::hash_hex;
 use crate::kdf::KdfStrength;
 use crate::kem::{KemPublicKey, KemSecretKey};
-use crate::net::{recv_file_over_tcp, recv_file_pake, send_file_over_tcp, send_file_pake};
+use crate::net::{
+    recv_file_over_tcp, recv_file_pake, send_file_over_tcp_persisted, send_file_pake,
+};
 use crate::ratchet::{
-    load_pq_session, save_pq_session, HandshakeInit, PqMessagePacket, PqRatchetSession,
-    PqRekeyPacket,
+    load_pq_session_with_params, save_pq_session, HandshakeInit, PqMessagePacket,
+    PqRatchetSession, PqRekeyPacket,
 };
 use crate::sign::{SigningKey, SlhPublicKey, SlhSecretKey, SlhSignature, VerifyingKey};
 use crate::utils::armor::{armor_decode, armor_encode, looks_armored};
@@ -189,6 +191,11 @@ pub fn run_mnemonic_decode(phrase: &str) -> Result<()> {
 
 /// Encrypts a raw Wilis secret key file (`.wks`, `.wsk`, `.wls`) into a `WENC` v1 envelope.
 pub fn run_key_protect(in_path: &str, out_path: &str, auth: AuthInput) -> Result<()> {
+    if paths_refer_to_same_file(Path::new(in_path), Path::new(out_path)) {
+        return Err(WilisError::InvalidParameters(
+            "key-protect output path must not overwrite the input key file".into(),
+        ));
+    }
     let (pass, keyfile_hash, strength) = match &auth {
         AuthInput::Passphrase {
             passphrase,
@@ -212,6 +219,11 @@ pub fn run_key_protect(in_path: &str, out_path: &str, auth: AuthInput) -> Result
 
 /// Decrypts a `WENC` v1 passphrase-protected secret key envelope back to raw key bytes (mode `0600`).
 pub fn run_key_unlock(in_path: &str, out_path: &str, auth: AuthInput) -> Result<()> {
+    if paths_refer_to_same_file(Path::new(in_path), Path::new(out_path)) {
+        return Err(WilisError::InvalidParameters(
+            "key-unlock output path must not overwrite the input envelope file".into(),
+        ));
+    }
     let (pass, keyfile_hash) = match &auth {
         AuthInput::Passphrase {
             passphrase,
@@ -305,6 +317,11 @@ pub fn run_keyring(file_path: &str, action: KeyringAction) -> Result<()> {
             println!("Removed contact '{name}' from '{file_path}'");
         }
         KeyringAction::Export { name, out_path } => {
+            if paths_refer_to_same_file(path, Path::new(&out_path)) {
+                return Err(WilisError::InvalidParameters(
+                    "keyring export output path must not overwrite the keyring file".into(),
+                ));
+            }
             let entry = kr.get(&name).ok_or_else(|| {
                 WilisError::InvalidFormat(format!("keyring contact '{name}' not found"))
             })?;
@@ -338,9 +355,11 @@ pub fn run_stego(action: StegoAction) -> Result<()> {
             out_file,
             key,
         } => {
-            if paths_refer_to_same_file(Path::new(&cover), Path::new(&out_file)) {
+            if paths_refer_to_same_file(Path::new(&cover), Path::new(&out_file))
+                || paths_refer_to_same_file(Path::new(&in_file), Path::new(&out_file))
+            {
                 return Err(WilisError::InvalidParameters(
-                    "stego output must not overwrite cover file in place".into(),
+                    "stego output must not overwrite cover or payload file in place".into(),
                 ));
             }
             let cover_bytes = read_bounded_file(Path::new(&cover), MAX_STEGO_FILE_BYTES)?;
@@ -357,6 +376,11 @@ pub fn run_stego(action: StegoAction) -> Result<()> {
             out_file,
             key,
         } => {
+            if paths_refer_to_same_file(Path::new(&in_file), Path::new(&out_file)) {
+                return Err(WilisError::InvalidParameters(
+                    "stego extract output must not overwrite the carrier input file".into(),
+                ));
+            }
             let stego_bytes = read_bounded_file(Path::new(&in_file), MAX_STEGO_FILE_BYTES)?;
             let mut extracted = stego_extract(&stego_bytes, key.as_bytes())?;
             let len = extracted.len();
@@ -379,6 +403,13 @@ pub fn run_hidden_create(
     hidden_in: &str,
     strength: KdfStrength,
 ) -> Result<()> {
+    if paths_refer_to_same_file(Path::new(decoy_in), Path::new(out_file))
+        || paths_refer_to_same_file(Path::new(hidden_in), Path::new(out_file))
+    {
+        return Err(WilisError::InvalidParameters(
+            "hidden container output path must not overwrite an input payload file".into(),
+        ));
+    }
     let mut decoy_data = read_bounded_file(Path::new(decoy_in), MAX_HIDDEN_FILE_BYTES)?;
     let mut hidden_data = match read_bounded_file(Path::new(hidden_in), MAX_HIDDEN_FILE_BYTES) {
         Ok(d) => d,
@@ -413,6 +444,11 @@ pub fn run_hidden_open(
     pass: &str,
     strength: KdfStrength,
 ) -> Result<()> {
+    if paths_refer_to_same_file(Path::new(in_file), Path::new(out_file)) {
+        return Err(WilisError::InvalidParameters(
+            "hidden open output path must not overwrite the container file".into(),
+        ));
+    }
     let blob = read_bounded_file(Path::new(in_file), MAX_HIDDEN_FILE_BYTES)?;
     let (_is_hidden, mut pt) =
         open_deniable_container(&blob, pass.as_bytes(), strength.to_params())?;
@@ -426,6 +462,11 @@ pub fn run_hidden_open(
 
 /// Generates a stateless post-quantum `WilisSLH` keypair (`<PREFIX>.wls` + `<PREFIX>.wlp`).
 pub fn run_slh_keygen(out_prefix: &str) -> Result<()> {
+    if out_prefix.is_empty() || out_prefix.ends_with('/') || out_prefix.ends_with('\\') {
+        return Err(WilisError::InvalidParameters(
+            "key output prefix must be a non-empty file prefix (not a directory)".into(),
+        ));
+    }
     let sk_path = format!("{out_prefix}.wls");
     let pk_path = format!("{out_prefix}.wlp");
     if fs::symlink_metadata(&sk_path).is_ok() || fs::symlink_metadata(&pk_path).is_ok() {
@@ -439,7 +480,10 @@ pub fn run_slh_keygen(out_prefix: &str) -> Result<()> {
     let res = write_secret_file(Path::new(&sk_path), &sk_bytes);
     zeroize_bytes(&mut sk_bytes);
     res?;
-    write_atomic_file(Path::new(&pk_path), &pk_bytes, false)?;
+    if let Err(e) = write_atomic_file(Path::new(&pk_path), &pk_bytes, false) {
+        let _ = fs::remove_file(&sk_path);
+        return Err(e);
+    }
     println!("Generated stateless WilisSLH post-quantum keypair (unlimited signatures):");
     println!("  Secret key (mode 0600) : {sk_path} ({} bytes)", crate::sign::SLH_SK_BYTES);
     println!("  Public key             : {pk_path} ({} bytes)", crate::sign::SLH_PK_BYTES);
@@ -449,6 +493,13 @@ pub fn run_slh_keygen(out_prefix: &str) -> Result<()> {
 
 /// Statelessly signs a file with `WilisSLH` (`WLSG` v1, optional ASCII Armor).
 pub fn run_slh_sign(sk_path: &str, in_path: &str, out_path: &str, armor: bool) -> Result<()> {
+    if paths_refer_to_same_file(Path::new(in_path), Path::new(out_path))
+        || paths_refer_to_same_file(Path::new(sk_path), Path::new(out_path))
+    {
+        return Err(WilisError::InvalidParameters(
+            "signature output path must not overwrite the input file or secret key".into(),
+        ));
+    }
     let mut sk_bytes = read_bounded_file(Path::new(sk_path), MAX_KEY_FILE_BYTES)?;
     let sk_res = SlhSecretKey::from_bytes(&sk_bytes);
     zeroize_bytes(&mut sk_bytes);
@@ -474,7 +525,7 @@ pub fn run_slh_sign(sk_path: &str, in_path: &str, out_path: &str, armor: bool) -
 pub fn run_slh_verify(pk_path: &str, in_path: &str, sig_path: &str) -> Result<()> {
     let pk_bytes = read_bounded_file(Path::new(pk_path), MAX_KEY_FILE_BYTES)?;
     let pk = SlhPublicKey::from_bytes(&pk_bytes)?;
-    let raw_sig = read_bounded_file(Path::new(sig_path), 64 * 1024)?;
+    let raw_sig = read_bounded_file(Path::new(sig_path), 256 * 1024)?;
     let sig_bytes = if let Ok(text) = std::str::from_utf8(&raw_sig) {
         if looks_armored(text) {
             let (_, decoded) = armor_decode(text, Some(SLH_SIG_ARMOR_LABEL))?;
@@ -509,13 +560,20 @@ pub fn run_send(addr: &str, file_path: &str, mode: NetAuthMode) -> Result<()> {
             let pk_bytes = read_bounded_file(Path::new(peer_kem_pk_path), MAX_KEY_FILE_BYTES)?;
             let peer_pk = KemPublicKey::from_bytes(&pk_bytes)?;
 
-            let summary = send_file_over_tcp(addr, Path::new(file_path), &mut sign_sk, &peer_pk, NET_CONTEXT)?;
-            // Persist updated stateful signing key counter immediately!
-            let mut updated = sign_sk.to_bytes();
-            let save_res = write_secret_file(Path::new(sign_sk_path), &updated);
-            zeroize_bytes(&mut updated);
-            save_res?;
-            summary
+            // Persist advanced stateful signing key BEFORE handshake bytes ever hit the wire!
+            send_file_over_tcp_persisted(
+                addr,
+                Path::new(file_path),
+                &mut sign_sk,
+                &peer_pk,
+                NET_CONTEXT,
+                |sk| {
+                    let mut updated = sk.to_bytes();
+                    let save_res = write_secret_file(Path::new(sign_sk_path), &updated);
+                    zeroize_bytes(&mut updated);
+                    save_res
+                },
+            )?
         }
         NetAuthMode::PkiRecv { .. } => {
             return Err(WilisError::CliUsage("invalid auth mode for send".into()));
@@ -562,7 +620,12 @@ pub fn run_recv(listen_addr: &str, out_dir: &str, mode: NetAuthMode) -> Result<(
 }
 
 /// Persistent Post-Quantum Ratchet CLI (`wilis ratchet init|accept|encrypt|decrypt|rekey|apply-rekey`).
-pub fn run_ratchet(state_path: &str, auth: AuthInput, action: RatchetAction) -> Result<()> {
+pub fn run_ratchet(
+    state_path: &str,
+    auth: AuthInput,
+    action: RatchetAction,
+    explicit_strength: Option<KdfStrength>,
+) -> Result<()> {
     let (pass, keyfile_hash, strength) = match &auth {
         AuthInput::Passphrase {
             passphrase,
@@ -584,6 +647,17 @@ pub fn run_ratchet(state_path: &str, auth: AuthInput, action: RatchetAction) -> 
             handshake_out,
             context,
         } => {
+            let hs_out_p = Path::new(&handshake_out);
+            if paths_refer_to_same_file(st_path, hs_out_p)
+                || paths_refer_to_same_file(Path::new(&sign_sk_path), st_path)
+                || paths_refer_to_same_file(Path::new(&sign_sk_path), hs_out_p)
+                || paths_refer_to_same_file(Path::new(&peer_kem_pk_path), st_path)
+                || paths_refer_to_same_file(Path::new(&peer_kem_pk_path), hs_out_p)
+            {
+                return Err(WilisError::InvalidParameters(
+                    "ratchet init output paths must not overlap state or key files".into(),
+                ));
+            }
             let mut sk_bytes = read_bounded_file(Path::new(&sign_sk_path), MAX_KEY_FILE_BYTES)?;
             let sk_res = SigningKey::from_bytes(&sk_bytes);
             zeroize_bytes(&mut sk_bytes);
@@ -598,8 +672,9 @@ pub fn run_ratchet(state_path: &str, auth: AuthInput, action: RatchetAction) -> 
             zeroize_bytes(&mut updated_sk);
             sk_save?;
 
-            save_pq_session(st_path, &session, pass, keyfile_hash, strength.to_params())?;
-            write_atomic_file(Path::new(&handshake_out), &init.to_bytes(), false)?;
+            let save_params = explicit_strength.unwrap_or(strength).to_params();
+            save_pq_session(st_path, &session, pass, keyfile_hash, save_params)?;
+            write_atomic_file(hs_out_p, &init.to_bytes(), false)?;
             println!("Initialized PQ ratchet session at '{state_path}' (handshake -> '{handshake_out}')");
         }
         RatchetAction::Accept {
@@ -608,6 +683,14 @@ pub fn run_ratchet(state_path: &str, auth: AuthInput, action: RatchetAction) -> 
             handshake_in,
             context,
         } => {
+            if paths_refer_to_same_file(st_path, Path::new(&handshake_in))
+                || paths_refer_to_same_file(st_path, Path::new(&kem_sk_path))
+                || paths_refer_to_same_file(st_path, Path::new(&peer_vk_path))
+            {
+                return Err(WilisError::InvalidParameters(
+                    "ratchet state path must not overwrite handshake or key files".into(),
+                ));
+            }
             let mut sk_bytes = read_bounded_file(Path::new(&kem_sk_path), MAX_KEY_FILE_BYTES)?;
             let sk_res = KemSecretKey::from_bytes(&sk_bytes);
             zeroize_bytes(&mut sk_bytes);
@@ -619,48 +702,100 @@ pub fn run_ratchet(state_path: &str, auth: AuthInput, action: RatchetAction) -> 
 
             let session =
                 PqRatchetSession::accept_handshake(&kem_sk, &peer_vk, &init, context.as_bytes())?;
-            save_pq_session(st_path, &session, pass, keyfile_hash, strength.to_params())?;
+            let save_params = explicit_strength.unwrap_or(strength).to_params();
+            save_pq_session(st_path, &session, pass, keyfile_hash, save_params)?;
             println!("Accepted PQ handshake '{handshake_in}' and saved session state to '{state_path}'");
         }
         RatchetAction::Encrypt { in_path, out_path, aad } => {
-            let mut session = load_pq_session(st_path, pass, keyfile_hash)?;
-            let mut pt = read_bounded_file(Path::new(&in_path), 16 * 1024 * 1024)?;
+            let in_p = Path::new(&in_path);
+            let out_p = Path::new(&out_path);
+            if paths_refer_to_same_file(st_path, out_p)
+                || paths_refer_to_same_file(in_p, out_p)
+                || paths_refer_to_same_file(in_p, st_path)
+            {
+                return Err(WilisError::InvalidParameters(
+                    "ratchet encrypt input, output, and state paths must be distinct".into(),
+                ));
+            }
+            let (mut session, loaded_params) =
+                load_pq_session_with_params(st_path, pass, keyfile_hash)?;
+            let mut pt = read_bounded_file(in_p, 16 * 1024 * 1024)?;
             let pkt = session.encrypt_next(&pt, aad.as_bytes());
             zeroize_bytes(&mut pt);
-            save_pq_session(st_path, &session, pass, keyfile_hash, strength.to_params())?;
-            write_atomic_file(Path::new(&out_path), &pkt.to_bytes(), false)?;
+            let save_params = explicit_strength
+                .map(|s| s.to_params())
+                .unwrap_or(loaded_params);
+            // Write output packet BEFORE committing advanced ratchet state so a failed write cannot desync the session.
+            write_atomic_file(out_p, &pkt.to_bytes(), false)?;
+            save_pq_session(st_path, &session, pass, keyfile_hash, save_params)?;
             println!(
                 "Ratchet-encrypted '{in_path}' -> '{out_path}' (epoch {}, msg #{})",
                 pkt.epoch, pkt.inner.counter
             );
         }
         RatchetAction::Decrypt { in_path, out_path, aad } => {
-            let mut session = load_pq_session(st_path, pass, keyfile_hash)?;
-            let raw = read_bounded_file(Path::new(&in_path), 16 * 1024 * 1024)?;
+            let in_p = Path::new(&in_path);
+            let out_p = Path::new(&out_path);
+            if paths_refer_to_same_file(st_path, out_p)
+                || paths_refer_to_same_file(in_p, out_p)
+                || paths_refer_to_same_file(in_p, st_path)
+            {
+                return Err(WilisError::InvalidParameters(
+                    "ratchet decrypt input, output, and state paths must be distinct".into(),
+                ));
+            }
+            let (mut session, loaded_params) =
+                load_pq_session_with_params(st_path, pass, keyfile_hash)?;
+            let raw = read_bounded_file(in_p, 16 * 1024 * 1024)?;
             let pkt = PqMessagePacket::from_bytes(&raw)?;
             let mut pt = session.decrypt_packet(&pkt, aad.as_bytes())?;
-            save_pq_session(st_path, &session, pass, keyfile_hash, strength.to_params())?;
-            let res = write_secret_file(Path::new(&out_path), &pt);
+            let save_params = explicit_strength
+                .map(|s| s.to_params())
+                .unwrap_or(loaded_params);
+            // Persist decrypted plaintext BEFORE advancing stored ratchet state so a write error never loses the message.
+            let res = write_secret_file(out_p, &pt);
             zeroize_bytes(&mut pt);
             res?;
+            save_pq_session(st_path, &session, pass, keyfile_hash, save_params)?;
             println!(
                 "Ratchet-decrypted '{in_path}' -> '{out_path}' (epoch {}, msg #{})",
                 pkt.epoch, pkt.inner.counter
             );
         }
         RatchetAction::Rekey { out_path } => {
-            let mut session = load_pq_session(st_path, pass, keyfile_hash)?;
+            let out_p = Path::new(&out_path);
+            if paths_refer_to_same_file(st_path, out_p) {
+                return Err(WilisError::InvalidParameters(
+                    "ratchet rekey output path must not overwrite the state file".into(),
+                ));
+            }
+            let (mut session, loaded_params) =
+                load_pq_session_with_params(st_path, pass, keyfile_hash)?;
             let rekey = session.initiate_rekey()?;
-            save_pq_session(st_path, &session, pass, keyfile_hash, strength.to_params())?;
-            write_atomic_file(Path::new(&out_path), &rekey.to_bytes(), false)?;
+            let save_params = explicit_strength
+                .map(|s| s.to_params())
+                .unwrap_or(loaded_params);
+            // Write rekey packet BEFORE committing the advanced epoch state to avoid permanent epoch desync.
+            write_atomic_file(out_p, &rekey.to_bytes(), false)?;
+            save_pq_session(st_path, &session, pass, keyfile_hash, save_params)?;
             println!("Initiated PQ-PCS rekey to epoch {} (packet -> '{out_path}')", rekey.new_epoch);
         }
         RatchetAction::ApplyRekey { in_path } => {
-            let mut session = load_pq_session(st_path, pass, keyfile_hash)?;
-            let raw = read_bounded_file(Path::new(&in_path), MAX_KEY_FILE_BYTES)?;
+            let in_p = Path::new(&in_path);
+            if paths_refer_to_same_file(st_path, in_p) {
+                return Err(WilisError::InvalidParameters(
+                    "ratchet state path must not refer to the rekey input file".into(),
+                ));
+            }
+            let (mut session, loaded_params) =
+                load_pq_session_with_params(st_path, pass, keyfile_hash)?;
+            let raw = read_bounded_file(in_p, MAX_KEY_FILE_BYTES)?;
             let rekey = PqRekeyPacket::from_bytes(&raw)?;
             session.accept_rekey(&rekey)?;
-            save_pq_session(st_path, &session, pass, keyfile_hash, strength.to_params())?;
+            let save_params = explicit_strength
+                .map(|s| s.to_params())
+                .unwrap_or(loaded_params);
+            save_pq_session(st_path, &session, pass, keyfile_hash, save_params)?;
             println!("Applied PQ-PCS rekey '{in_path}' -> advanced session to epoch {}", session.epoch());
         }
     }

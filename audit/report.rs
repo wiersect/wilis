@@ -96,7 +96,7 @@ pub fn format_audit_report(summary: &AuditSummary) -> String {
         ));
     }
 
-    out.push_str("[2/8] Bit Independence Criterion (BIC, 512 trials x 2016 bit pairs)\n");
+    out.push_str("[2/8] Bit Independence Criterion (BIC, 6 input bits x 512 trials x 73,536 bit pairs)\n");
     out.push_str(&format!(
         "  Max |corr| : {:.4} | Avg |corr| : {:.4} -> {}\n\n",
         summary.bic.max_abs_correlation,

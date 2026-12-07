@@ -28,6 +28,20 @@ pub const MAX_HIDDEN_CONTAINER_BYTES: usize = 32 * 1024 * 1024;
 /// Encrypted slot header: `len: u32 LE` (4) + `nonce: 24B` + `tag: 32B` = 60 bytes (masked by XOF).
 const SLOT_HDR_BYTES: usize = 4 + NONCE_BYTES + TAG_BYTES;
 
+fn derive_hidden_jitter(base_key: &[u8; 32], salt: &[u8; SALT_BYTES], jitter_window: usize) -> usize {
+    if jitter_window == 0 {
+        return 0;
+    }
+    let mut xof = WilisXof::new(b"WHID_OFFSET_V2");
+    xof.absorb(base_key);
+    xof.absorb(salt);
+    let mut raw = [0u8; 8];
+    xof.squeeze(&mut raw);
+    let val = u64::from_le_bytes(raw);
+    zeroize_bytes(&mut raw);
+    (val % ((jitter_window as u64) + 1)) as usize
+}
+
 fn expand_slot_material(
     base_key: &[u8; 32],
     salt: &[u8; SALT_BYTES],
@@ -125,10 +139,12 @@ pub fn create_deniable_container(
 
     let body_len = container_size - SALT_BYTES;
     let half = body_len / 2;
-    let max_slot_payload = half.saturating_sub(SLOT_HDR_BYTES);
-    if decoy_payload.len() > max_slot_payload || hidden_payload.len() > max_slot_payload {
+    let jitter_window = (half / 8).min(4096);
+    let max_outer_payload = half.saturating_sub(SLOT_HDR_BYTES);
+    let max_hidden_payload = (body_len - half - jitter_window).saturating_sub(SLOT_HDR_BYTES);
+    if decoy_payload.len() > max_outer_payload || hidden_payload.len() > max_hidden_payload {
         return Err(WilisError::InvalidParameters(format!(
-            "each payload must fit within {max_slot_payload} bytes for container_size {container_size}"
+            "payloads exceed slot limits (outer <= {max_outer_payload} B, hidden <= {max_hidden_payload} B for container_size {container_size})"
         )));
     }
 
@@ -143,7 +159,8 @@ pub fn create_deniable_container(
     let (mut hk, mut hmask) = expand_slot_material(hidden_base.as_bytes(), &salt, b"WHID_INNER_V1");
 
     let outer_off = SALT_BYTES;
-    let hidden_off = SALT_BYTES + half;
+    let hidden_jitter = derive_hidden_jitter(hidden_base.as_bytes(), &salt, jitter_window);
+    let hidden_off = SALT_BYTES + half + hidden_jitter;
 
     let mut outer_aad = Vec::with_capacity(16 + SALT_BYTES);
     outer_aad.extend_from_slice(b"WHID_AAD_OUT_V1:");
@@ -193,12 +210,21 @@ pub fn open_deniable_container(
     zeroize_bytes(&mut dk);
     zeroize_bytes(&mut dmask);
 
-    // 2. Probe hidden region
+    // 2. Probe hidden region at passphrase-derived offset inside the second half
+    let jitter_window = (half / 8).min(4096);
+    let hidden_jitter = derive_hidden_jitter(base_key.as_bytes(), &salt, jitter_window);
     let (mut hk, mut hmask) = expand_slot_material(base_key.as_bytes(), &salt, b"WHID_INNER_V1");
     let mut inner_aad = Vec::with_capacity(16 + SALT_BYTES);
     inner_aad.extend_from_slice(b"WHID_AAD_HID_V1:");
     inner_aad.extend_from_slice(&salt);
-    let hidden_res = try_read_masked_slot(blob, SALT_BYTES + half, blob.len(), &hk, &hmask, &inner_aad);
+    let hidden_res = try_read_masked_slot(
+        blob,
+        SALT_BYTES + half + hidden_jitter,
+        blob.len(),
+        &hk,
+        &hmask,
+        &inner_aad,
+    );
     zeroize_bytes(&mut hk);
     zeroize_bytes(&mut hmask);
 

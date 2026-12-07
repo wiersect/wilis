@@ -62,7 +62,7 @@ fn signcrypt_transcript(
 /// Signcrypts `plaintext` from `sender_sk` to `recipient_pk` into a `WPSC` v1 packet.
 ///
 /// Wire layout:
-/// `[ "WPSC": 4B ][ ver=1: 1B ][ kem_ct: 1668B ][ nonce: 24B ][ sig: 8165B ][ aead_ct: N ][ tag: 32B ]`
+/// `[ "WPSC": 4B ][ ver=1: 1B ][ kem_ct: 1668B ][ nonce: 24B ][ sig: 40997B ][ aead_ct: N ][ tag: 32B ]`
 pub fn signcrypt(
     sender_sk: &SlhSecretKey,
     recipient_pk: &KemPublicKey,

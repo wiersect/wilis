@@ -6,8 +6,8 @@ import (
 	"testing"
 )
 
-func TestAll33Functions(t *testing.T) {
-	if got := Version(); got != "0.7.0" {
+func TestAll35Functions(t *testing.T) {
+	if got := Version(); got != "0.7.1" {
 		t.Fatalf("unexpected version: %q", got)
 	}
 
@@ -26,7 +26,7 @@ func TestAll33Functions(t *testing.T) {
 	rn, _ := RandomBytes(NonceBytes)
 	copy(nonce[:], rn)
 
-	msg := []byte("Hello from Wilis v0.7.0 Go cgo 33-function binding!")
+	msg := []byte("Hello from Wilis v0.7.1 Go cgo 35-function binding!")
 
 	if !ConstantTimeEq(msg, msg) || ConstantTimeEq(msg, []byte("different")) {
 		t.Fatalf("ConstantTimeEq failed")
@@ -67,6 +67,14 @@ func TestAll33Functions(t *testing.T) {
 	sivPt, err := SivOpen(key, []byte("siv"), sivCt, sivTag)
 	if err != nil || !bytes.Equal(sivPt, msg) {
 		t.Fatalf("SivOpen mismatch: %v", err)
+	}
+	sivNCt, sivNTag, err := SivSealNonce(key, nonce, []byte("siv"), msg)
+	if err != nil {
+		t.Fatalf("SivSealNonce: %v", err)
+	}
+	sivNPt, err := SivOpenNonce(key, nonce, []byte("siv"), sivNCt, sivNTag)
+	if err != nil || !bytes.Equal(sivNPt, msg) {
+		t.Fatalf("SivOpenNonce mismatch: %v", err)
 	}
 
 	// KDF v2 & v3 Parallel

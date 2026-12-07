@@ -561,6 +561,8 @@ pub fn unpack_directory_v2<R: Read>(reader: &mut R, dest_dir: &Path) -> Result<u
     let mut copy_buf = [0u8; 64 * 1024];
     let mut seen_files_ci: HashSet<String> = HashSet::new();
     let mut seen_dirs_ci: HashSet<String> = HashSet::new();
+    let mut created_files: Vec<PathBuf> = Vec::new();
+    let mut created_dirs: Vec<PathBuf> = Vec::new();
 
     let extract_res = (|| -> Result<()> {
         for _ in 0..entry_count {
@@ -622,7 +624,11 @@ pub fn unpack_directory_v2<R: Read>(reader: &mut R, dest_dir: &Path) -> Result<u
                             "duplicate or conflicting directory entry in WDIR v2: '{rel_path}'"
                         )));
                     }
+                    let existed = target_path.exists();
                     create_secure_dir_all(&target_path)?;
+                    if !existed {
+                        created_dirs.push(target_path);
+                    }
                 }
                 KIND_FILE => {
                     if seen_dirs_ci.contains(&full_ci) || !seen_files_ci.insert(full_ci) {
@@ -631,7 +637,11 @@ pub fn unpack_directory_v2<R: Read>(reader: &mut R, dest_dir: &Path) -> Result<u
                         )));
                     }
                     if let Some(parent) = target_path.parent() {
+                        let existed = parent.exists();
                         create_secure_dir_all(parent)?;
+                        if !existed {
+                            created_dirs.push(parent.to_path_buf());
+                        }
                     }
 
                     let (tmp_path, mut out_file) = create_unique_temp_file(&target_path, true)?;
@@ -674,17 +684,18 @@ pub fn unpack_directory_v2<R: Read>(reader: &mut R, dest_dir: &Path) -> Result<u
                     })();
                     drop(out_file);
                     if let Err(e) = write_res {
-                        let _ = fs::remove_file(&tmp_path);
+                        wipe_and_remove_staging(&tmp_path);
                         return Err(e);
                     }
                     if let Err(e) = ensure_no_symlink_components(dest_dir, &rel_path) {
-                        let _ = fs::remove_file(&tmp_path);
+                        wipe_and_remove_staging(&tmp_path);
                         return Err(e);
                     }
                     if let Err(e) = fs::rename(&tmp_path, &target_path) {
-                        let _ = fs::remove_file(&tmp_path);
+                        wipe_and_remove_staging(&tmp_path);
                         return Err(e.into());
                     }
+                    created_files.push(target_path);
                 }
                 other => {
                     return Err(WilisError::InvalidFormat(format!(
@@ -711,30 +722,274 @@ pub fn unpack_directory_v2<R: Read>(reader: &mut R, dest_dir: &Path) -> Result<u
     })();
 
     zeroize_bytes(&mut copy_buf);
-    extract_res?;
+    if let Err(e) = extract_res {
+        for f in created_files.iter().rev() {
+            wipe_and_remove_staging(f);
+        }
+        for d in created_dirs.iter().rev() {
+            let _ = fs::remove_dir(d);
+        }
+        return Err(e);
+    }
     Ok(entry_count)
 }
 
-/// Creates a unique sibling temporary file used to stream-decrypt `WILS` v2 to disk in
-/// constant RAM before unpacking cleanly into `dest_dir` ONLY after full authentication.
+/// Read-only dry-run pre-validation pass over a `WDIR` v1 or v2 archive stream.
+/// Verifies every header, path sanitization rule, symlink check, duplicate/case-insensitive
+/// conflict, compressed payload integrity, exact entry size, and EOF boundary WITHOUT
+/// creating or modifying a single file or directory inside `dest_dir`.
+fn validate_archive_dry_run<R: Read>(reader: &mut R, dest_dir: &Path) -> Result<()> {
+    let mut prefix = [0u8; 5];
+    read_exact_fmt(reader, &mut prefix, "truncated WDIR archive header")?;
+    if prefix[0..4] != WDIR_MAGIC {
+        return Err(WilisError::InvalidFormat("invalid WDIR archive magic".into()));
+    }
+    let version = prefix[4];
+    if version != 1 && version != WDIR_V2_VERSION {
+        return Err(WilisError::InvalidFormat(format!(
+            "unsupported WDIR version: {version}"
+        )));
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(dest_dir) {
+        if meta.file_type().is_symlink() {
+            return Err(WilisError::InvalidFormat(
+                "destination directory must not be a symlink".into(),
+            ));
+        }
+        if !meta.file_type().is_dir() {
+            return Err(WilisError::InvalidFormat(
+                "destination path exists and is not a directory".into(),
+            ));
+        }
+    }
+
+    let mut drain_buf = [0u8; 64 * 1024];
+    let mut seen_files_ci: HashSet<String> = HashSet::new();
+    let mut seen_dirs_ci: HashSet<String> = HashSet::new();
+
+    let res = (|| -> Result<()> {
+        if version == 1 {
+            let mut cnt_buf = [0u8; 8];
+            read_exact_fmt(reader, &mut cnt_buf, "truncated WDIR v1 entry count")?;
+            let entry_count = u64::from_le_bytes(cnt_buf);
+            if entry_count > MAX_ARCHIVE_ENTRIES {
+                return Err(WilisError::InvalidFormat(format!(
+                    "WDIR v1 entry_count {entry_count} exceeds safety limit ({MAX_ARCHIVE_ENTRIES})"
+                )));
+            }
+            for _ in 0..entry_count {
+                let mut pl_buf = [0u8; 4];
+                read_exact_fmt(reader, &mut pl_buf, "truncated WDIR v1 path length")?;
+                let path_len = u32::from_le_bytes(pl_buf) as usize;
+                if path_len == 0 || path_len > 4096 {
+                    return Err(WilisError::InvalidFormat("invalid WDIR v1 path length".into()));
+                }
+                let mut path_bytes = vec![0u8; path_len];
+                read_exact_fmt(reader, &mut path_bytes, "truncated WDIR v1 path")?;
+                let rel_path = String::from_utf8(path_bytes)
+                    .map_err(|_| WilisError::InvalidEncoding("non-UTF-8 path in WDIR v1".into()))?;
+                let _ = sanitize_archive_path(dest_dir, &rel_path)?;
+                let norm_ci = Path::new(&rel_path)
+                    .components()
+                    .filter_map(|c| match c {
+                        Component::Normal(p) => p.to_str().map(|s| s.to_ascii_lowercase()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                let full_ci = norm_ci.join("/");
+                for depth in 1..norm_ci.len() {
+                    let prefix_ci = norm_ci[..depth].join("/");
+                    if seen_files_ci.contains(&prefix_ci) {
+                        return Err(WilisError::InvalidFormat(format!(
+                            "file-vs-directory path conflict in WDIR v1: '{rel_path}'"
+                        )));
+                    }
+                    seen_dirs_ci.insert(prefix_ci);
+                }
+                if seen_dirs_ci.contains(&full_ci) || !seen_files_ci.insert(full_ci) {
+                    return Err(WilisError::InvalidFormat(format!(
+                        "duplicate or conflicting file entry in WDIR v1: '{rel_path}'"
+                    )));
+                }
+                ensure_no_symlink_components(dest_dir, &rel_path)?;
+
+                let mut sz_buf = [0u8; 8];
+                read_exact_fmt(reader, &mut sz_buf, "truncated WDIR v1 file length")?;
+                let mut rem = u64::from_le_bytes(sz_buf);
+                while rem > 0 {
+                    let chunk = rem.min(drain_buf.len() as u64) as usize;
+                    read_exact_fmt(reader, &mut drain_buf[..chunk], "truncated WDIR v1 file payload")?;
+                    rem -= chunk as u64;
+                }
+            }
+        } else {
+            let mut rest_hdr = [0u8; 9];
+            read_exact_fmt(reader, &mut rest_hdr, "truncated WDIR v2 header")?;
+            let archive_flags = rest_hdr[0];
+            if (archive_flags & !ARCHIVE_FLAG_COMPRESS) != 0 {
+                return Err(WilisError::InvalidFormat(format!(
+                    "unknown WDIR v2 archive flags: 0x{archive_flags:02x}"
+                )));
+            }
+            let entry_count = u64::from_le_bytes(rest_hdr[1..9].try_into().expect("8 bytes"));
+            if entry_count > MAX_ARCHIVE_ENTRIES {
+                return Err(WilisError::InvalidFormat(format!(
+                    "WDIR v2 entry_count {entry_count} exceeds safety limit ({MAX_ARCHIVE_ENTRIES})"
+                )));
+            }
+            for _ in 0..entry_count {
+                let mut meta_hdr = [0u8; 6];
+                read_exact_fmt(reader, &mut meta_hdr, "truncated WDIR v2 entry header")?;
+                let kind = meta_hdr[0];
+                let mode_flags = meta_hdr[1];
+                if (mode_flags & !(MODE_EXEC | MODE_LZSS)) != 0 {
+                    return Err(WilisError::InvalidFormat(format!(
+                        "unknown WDIR v2 entry flags: 0x{mode_flags:02x}"
+                    )));
+                }
+                let path_len = u32::from_le_bytes(meta_hdr[2..6].try_into().expect("4 bytes")) as usize;
+                if path_len == 0 || path_len > 4096 {
+                    return Err(WilisError::InvalidFormat("invalid WDIR v2 entry path length".into()));
+                }
+                let mut path_bytes = vec![0u8; path_len];
+                read_exact_fmt(reader, &mut path_bytes, "truncated WDIR v2 entry path")?;
+                let rel_path = String::from_utf8(path_bytes)
+                    .map_err(|_| WilisError::InvalidEncoding("non-UTF-8 path in WDIR v2".into()))?;
+                let _ = sanitize_archive_path(dest_dir, &rel_path)?;
+                let norm_ci = Path::new(&rel_path)
+                    .components()
+                    .filter_map(|c| match c {
+                        Component::Normal(p) => p.to_str().map(|s| s.to_ascii_lowercase()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                let full_ci = norm_ci.join("/");
+                for depth in 1..norm_ci.len() {
+                    let prefix_ci = norm_ci[..depth].join("/");
+                    if seen_files_ci.contains(&prefix_ci) {
+                        return Err(WilisError::InvalidFormat(format!(
+                            "file-vs-directory path conflict in WDIR v2: '{rel_path}'"
+                        )));
+                    }
+                    seen_dirs_ci.insert(prefix_ci);
+                }
+                ensure_no_symlink_components(dest_dir, &rel_path)?;
+
+                let mut size_buf = [0u8; 8];
+                read_exact_fmt(reader, &mut size_buf, "truncated WDIR v2 payload length")?;
+                let payload_len = u64::from_le_bytes(size_buf);
+                match kind {
+                    KIND_EMPTY_DIR => {
+                        if payload_len != 0 {
+                            return Err(WilisError::InvalidFormat(
+                                "WDIR v2 empty directory entry must have zero payload length".into(),
+                            ));
+                        }
+                        if seen_files_ci.contains(&full_ci) || !seen_dirs_ci.insert(full_ci) {
+                            return Err(WilisError::InvalidFormat(format!(
+                                "duplicate or conflicting directory entry in WDIR v2: '{rel_path}'"
+                            )));
+                        }
+                    }
+                    KIND_FILE => {
+                        if seen_dirs_ci.contains(&full_ci) || !seen_files_ci.insert(full_ci) {
+                            return Err(WilisError::InvalidFormat(format!(
+                                "duplicate or conflicting file entry in WDIR v2: '{rel_path}'"
+                            )));
+                        }
+                        if (mode_flags & MODE_LZSS) != 0 {
+                            if payload_len > MAX_COMPRESSIBLE_FILE_BYTES + 1024 * 1024 {
+                                return Err(WilisError::InvalidFormat(
+                                    "WDIR v2 compressed entry exceeds safety ceiling".into(),
+                                ));
+                            }
+                            let mut comp = vec![0u8; payload_len as usize];
+                            read_exact_fmt(reader, &mut comp, "truncated WDIR v2 compressed entry")?;
+                            let dec_res = decompress(&comp, MAX_COMPRESSIBLE_FILE_BYTES as usize);
+                            zeroize_bytes(&mut comp);
+                            let mut raw = dec_res?;
+                            zeroize_bytes(&mut raw);
+                        } else {
+                            let mut rem = payload_len;
+                            while rem > 0 {
+                                let chunk = rem.min(drain_buf.len() as u64) as usize;
+                                read_exact_fmt(
+                                    reader,
+                                    &mut drain_buf[..chunk],
+                                    "truncated WDIR v2 file payload",
+                                )?;
+                                rem -= chunk as u64;
+                            }
+                        }
+                    }
+                    other => {
+                        return Err(WilisError::InvalidFormat(format!(
+                            "unknown WDIR v2 entry kind: {other}"
+                        )));
+                    }
+                }
+            }
+        }
+
+        let mut trailing = [0u8; 1];
+        loop {
+            match reader.read(&mut trailing) {
+                Ok(0) => break,
+                Ok(_) => {
+                    return Err(WilisError::InvalidFormat(
+                        "unexpected trailing bytes after WDIR archive end".into(),
+                    ));
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    })();
+
+    zeroize_bytes(&mut drain_buf);
+    res
+}
+
+/// Securely overwrites and deletes a temporary staging/partial file so decrypted plaintext
+/// never lingers on disk after extraction or failure.
+fn wipe_and_remove_staging(path: &Path) {
+    if crate::utils::memlock::shred_file(path, 1).is_err() {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Creates a unique sibling temporary file on the SAME filesystem as `dest_dir` (never using
+/// `with_extension` and never spilling decrypted plaintext into shared `/tmp`).
 fn create_staging_archive(dest_dir: &Path) -> Result<(PathBuf, File)> {
     let mut rnd = [0u8; 8];
     fill_random(&mut rnd)?;
-    let tag = format!("wilis-stage-{}", encode_hex(&rnd));
-    let parent_exists = dest_dir
-        .parent()
-        .map(|p| p.as_os_str().is_empty() || p.is_dir())
-        .unwrap_or(true);
-    let anchor = if parent_exists {
-        dest_dir.with_extension(&tag)
+    let stage_name = format!(".wilis-stage-{}", encode_hex(&rnd));
+    let stage_dir = if dest_dir.file_name().is_some() {
+        let parent = dest_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        create_secure_dir_all(parent)?;
+        parent.to_path_buf()
     } else {
-        std::env::temp_dir().join(&tag)
+        if let Ok(meta) = fs::symlink_metadata(dest_dir) {
+            if meta.file_type().is_symlink() {
+                return Err(WilisError::InvalidFormat(
+                    "destination directory must not be a symlink".into(),
+                ));
+            }
+        }
+        create_secure_dir_all(dest_dir)?;
+        dest_dir.to_path_buf()
     };
+    let anchor = stage_dir.join(stage_name);
     create_unique_temp_file(&anchor, true)
 }
 
-/// Authenticates, decrypts in constant memory, and safely unpacks a `WILS` v2 directory
-/// archive (supporting BOTH `WDIR` v1 and `WDIR` v2!) using a raw 256-bit key.
+/// Authenticates, decrypts in constant memory, dry-run validates, and safely unpacks a `WILS` v2
+/// directory archive (supporting BOTH `WDIR` v1 and `WDIR` v2!) using a raw 256-bit key.
 pub fn decrypt_directory_v2_with_key(
     key: &[u8; KEY_BYTES],
     input_file: &Path,
@@ -747,17 +1002,22 @@ pub fn decrypt_directory_v2_with_key(
             let mut reader = BufReader::new(File::open(input_file)?);
             let mut writer = BufWriter::new(stage_file);
             decrypt_stream_with_key(key, &mut reader, &mut writer, user_aad)?;
-            writer.flush()?;
+            let file = writer.into_inner().map_err(|e| e.into_error())?;
+            file.sync_all()?;
+        }
+        {
+            let mut dry_reader = BufReader::new(File::open(&stage_path)?);
+            validate_archive_dry_run(&mut dry_reader, dest_dir)?;
         }
         let mut stage_reader = BufReader::new(File::open(&stage_path)?);
         unpack_directory_v2(&mut stage_reader, dest_dir)
     })();
-    let _ = fs::remove_file(&stage_path);
+    wipe_and_remove_staging(&stage_path);
     res
 }
 
-/// Authenticates, decrypts in constant memory, and safely unpacks a `WILS` v2 directory
-/// archive (supporting BOTH `WDIR` v1 and `WDIR` v2!) using a passphrase (+ optional keyfile).
+/// Authenticates, decrypts in constant memory, dry-run validates, and safely unpacks a `WILS` v2
+/// directory archive (supporting BOTH `WDIR` v1 and `WDIR` v2!) using a passphrase (+ optional keyfile).
 pub fn decrypt_directory_v2_with_passphrase(
     passphrase: &[u8],
     keyfile_hash: Option<&[u8; HASH_BYTES]>,
@@ -777,11 +1037,16 @@ pub fn decrypt_directory_v2_with_passphrase(
                 &mut writer,
                 user_aad,
             )?;
-            writer.flush()?;
+            let file = writer.into_inner().map_err(|e| e.into_error())?;
+            file.sync_all()?;
+        }
+        {
+            let mut dry_reader = BufReader::new(File::open(&stage_path)?);
+            validate_archive_dry_run(&mut dry_reader, dest_dir)?;
         }
         let mut stage_reader = BufReader::new(File::open(&stage_path)?);
         unpack_directory_v2(&mut stage_reader, dest_dir)
     })();
-    let _ = fs::remove_file(&stage_path);
+    wipe_and_remove_staging(&stage_path);
     res
 }

@@ -32,9 +32,14 @@ fn validate_key_prefix(out_prefix: &str) -> Result<()> {
 /// Generates a post-quantum `WilisKEM` keypair (`<prefix>.wks` secret, `<prefix>.wkp` public).
 pub fn run_kem_keygen(out_prefix: &str) -> Result<()> {
     validate_key_prefix(out_prefix)?;
-    let (sk, pk) = keygen()?;
     let pk_path = format!("{out_prefix}.wkp");
     let sk_path = format!("{out_prefix}.wks");
+    if fs::symlink_metadata(&sk_path).is_ok() || fs::symlink_metadata(&pk_path).is_ok() {
+        return Err(WilisError::InvalidFormat(format!(
+            "refusing to overwrite existing key files '{sk_path}' or '{pk_path}'"
+        )));
+    }
+    let (sk, pk) = keygen()?;
 
     let pk_bytes = pk.to_bytes();
     let mut sk_bytes = sk.to_bytes();
@@ -226,7 +231,7 @@ pub fn run_pub_decrypt(sk_path: &str, aad: &str, input_path: &str, output_path: 
 
     match prefix[4] {
         1 => {
-            let packet = fs::read(in_p)?;
+            let packet = read_bounded_file(in_p, MAX_ARMORED_WPKE_BYTES)?;
             decrypt_wpke_buffer(&sk, &packet, aad, input_path, out_p, output_path)
         }
         2 => {

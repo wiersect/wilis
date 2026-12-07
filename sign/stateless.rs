@@ -2,17 +2,20 @@
 //! built strictly from `WilisHash-256` & `WilisXOF` (zero external dependencies).
 //!
 //! Unlike stateful [`crate::sign::SigningKey`], `WilisSLH` requires NO mutable signature
-//! counter, can be safely cloned across distributed servers, and supports unlimited signatures:
-//! - **FORS (Forest of Random Subsets):** `K = 16` Merkle trees of height `A = 6` (64 leaves/tree)
-//! - **Hypertree:** `D = 2` layers of WOTS+ Merkle subtrees (`H' = 4`, total height `H = 8`)
+//! counter, can be safely cloned across distributed servers, and supports NIST FIPS 205-class
+//! stateless signatures over a 64-bit hypertree:
+//! - **FORS (Forest of Random Subsets):** `K = 16` Merkle trees of height `A = 8` (256 leaves/tree,
+//!   providing 128-bit single-instance security)
+//! - **Hypertree:** `D = 16` layers of WOTS+ Merkle subtrees (`H' = 4`, total height `H = 64`,
+//!   `2^64` collision-free FORS instances with full 64-bit subtree domain separation)
 //! - **Hedged Randomization:** Mixes `sk_prf` with fresh OS CSPRNG bytes for deterministic fallback safety.
-//! - **Compact Wire Formats:** `WLP1` (`100` B pk), `WLS1` (`164` B sk), `WLSG` (`8,165` B sig).
+//! - **Canonical Wire Formats:** `WLP1` (`100` B pk), `WLS1` (`164` B sk), `WLSG` (`40,997` B sig).
 
 use crate::core::constants::HASH_BYTES;
 use crate::error::{Result, WilisError};
 use crate::hash::{hash, WilisHash};
 use crate::mac::WilisMac;
-use crate::sign::wots::{wots_recover_leaf_pk_hash, wots_sign_digest, WOTS_LEN, WOTS_MAX_STEP, wots_chain};
+use crate::sign::wots::{compute_leaf_pk_hash, wots_recover_leaf_pk_hash, wots_sign_digest, WOTS_LEN};
 use crate::utils::constant_time::ct_eq;
 use crate::utils::random::fill_random;
 use crate::utils::zeroize::zeroize_bytes;
@@ -24,11 +27,11 @@ const SLH_SIG_MAGIC: [u8; 4] = *b"WLSG";
 const SLH_SIG_VER: u8 = 1;
 
 const FORS_TREES: usize = 16;
-const FORS_HEIGHT: usize = 6;
-const FORS_LEAVES: usize = 1 << FORS_HEIGHT; // 64
-const HT_LAYERS: usize = 2;
+const FORS_HEIGHT: usize = 8;
+const FORS_LEAVES: usize = 1 << FORS_HEIGHT; // 256
+const HT_LAYERS: usize = 16;
 const SUBTREE_HEIGHT: usize = 4;
-const SUBTREE_LEAVES: usize = 1 << SUBTREE_HEIGHT; // 16
+const SUBTREE_LEAVES: usize = 1 << SUBTREE_HEIGHT; // 16 (total hypertree height H = 16 * 4 = 64)
 
 /// Serialized `WLP1` stateless public key size (`4 + 32 + 32 + 32 = 100` bytes).
 pub const SLH_PK_BYTES: usize = 4 + HASH_BYTES * 3;
@@ -36,7 +39,7 @@ pub const SLH_PK_BYTES: usize = 4 + HASH_BYTES * 3;
 /// Serialized `WLS1` stateless secret key size (`4 + 32*5 = 164` bytes).
 pub const SLH_SK_BYTES: usize = 4 + HASH_BYTES * 5;
 
-/// Serialized `WLSG` stateless signature size (`8,165` bytes).
+/// Serialized `WLSG` stateless signature size (`40,997` bytes).
 pub const SLH_SIG_BYTES: usize =
     4 + 1 + HASH_BYTES + FORS_TREES * (1 + FORS_HEIGHT) * HASH_BYTES + HT_LAYERS * (WOTS_LEN + SUBTREE_HEIGHT) * HASH_BYTES;
 
@@ -63,7 +66,7 @@ impl Drop for SlhSecretKey {
     }
 }
 
-/// Stateless post-quantum signature (`WLSG` v1, `8,165` bytes).
+/// Stateless post-quantum signature (`WLSG` v1, `40,997` bytes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlhSignature {
     pub randomizer: [u8; HASH_BYTES],
@@ -73,23 +76,38 @@ pub struct SlhSignature {
     pub ht_paths: [[[u8; HASH_BYTES]; SUBTREE_HEIGHT]; HT_LAYERS],
 }
 
-fn slh_leaf_addr(layer: u8, tree_idx: u32, leaf_idx: u32) -> u32 {
-    ((layer as u32) << 24) ^ ((tree_idx & 0xFFFF) << 8) ^ (leaf_idx & 0xFF)
+/// Derives a collision-free 256-bit subtree public seed binding the full 64-bit `(layer, tree_idx)`
+/// address so `WOTS+` tweakable hashes never truncate or collide across all `2^64` instances.
+fn derive_subtree_pub_seed(
+    pub_seed: &[u8; HASH_BYTES],
+    layer: u8,
+    tree_idx: u64,
+) -> [u8; HASH_BYTES] {
+    let mut h = WilisHash::new();
+    h.update(b"WSLH_SUB_PUB1");
+    h.update(pub_seed);
+    h.update(&[layer]);
+    h.update(&tree_idx.to_le_bytes());
+    h.finalize()
 }
 
 fn slh_node_hash(
     pub_seed: &[u8; HASH_BYTES],
     domain: &[u8; 8],
-    tag_a: u32,
-    tag_b: u32,
+    addr64: u64,
+    sub_id: u32,
+    level: u32,
+    node_idx: u32,
     left: &[u8; HASH_BYTES],
     right: &[u8; HASH_BYTES],
 ) -> [u8; HASH_BYTES] {
     let mut h = WilisHash::new();
     h.update(domain);
     h.update(pub_seed);
-    h.update(&tag_a.to_le_bytes());
-    h.update(&tag_b.to_le_bytes());
+    h.update(&addr64.to_le_bytes());
+    h.update(&sub_id.to_le_bytes());
+    h.update(&level.to_le_bytes());
+    h.update(&node_idx.to_le_bytes());
     h.update(left);
     h.update(right);
     h.finalize()
@@ -98,7 +116,7 @@ fn slh_node_hash(
 fn fors_secret_val(
     sk_seed: &[u8; HASH_BYTES],
     pub_seed: &[u8; HASH_BYTES],
-    tree_addr: u32,
+    fors_addr: u64,
     fors_tree: usize,
     leaf: usize,
 ) -> [u8; HASH_BYTES] {
@@ -106,7 +124,7 @@ fn fors_secret_val(
     h.update(b"WSLH_FSK");
     h.update(sk_seed);
     h.update(pub_seed);
-    h.update(&tree_addr.to_le_bytes());
+    h.update(&fors_addr.to_le_bytes());
     h.update(&(fors_tree as u16).to_le_bytes());
     h.update(&(leaf as u16).to_le_bytes());
     h.finalize()
@@ -114,7 +132,7 @@ fn fors_secret_val(
 
 fn fors_leaf_hash(
     pub_seed: &[u8; HASH_BYTES],
-    tree_addr: u32,
+    fors_addr: u64,
     fors_tree: usize,
     leaf: usize,
     secret_val: &[u8; HASH_BYTES],
@@ -122,7 +140,7 @@ fn fors_leaf_hash(
     let mut h = WilisHash::new();
     h.update(b"WSLH_FLF");
     h.update(pub_seed);
-    h.update(&tree_addr.to_le_bytes());
+    h.update(&fors_addr.to_le_bytes());
     h.update(&(fors_tree as u16).to_le_bytes());
     h.update(&(leaf as u16).to_le_bytes());
     h.update(secret_val);
@@ -132,7 +150,7 @@ fn fors_leaf_hash(
 fn fors_sign_and_pk(
     sk_seed: &[u8; HASH_BYTES],
     pub_seed: &[u8; HASH_BYTES],
-    tree_addr: u32,
+    fors_addr: u64,
     indices: &[usize; FORS_TREES],
 ) -> (
     [[u8; HASH_BYTES]; FORS_TREES],
@@ -146,8 +164,8 @@ fn fors_sign_and_pk(
     for t in 0..FORS_TREES {
         let mut level = [[0u8; HASH_BYTES]; FORS_LEAVES];
         for l in 0..FORS_LEAVES {
-            let mut s = fors_secret_val(sk_seed, pub_seed, tree_addr, t, l);
-            level[l] = fors_leaf_hash(pub_seed, tree_addr, t, l, &s);
+            let mut s = fors_secret_val(sk_seed, pub_seed, fors_addr, t, l);
+            level[l] = fors_leaf_hash(pub_seed, fors_addr, t, l, &s);
             if l == indices[t] {
                 secrets[t] = s;
             }
@@ -163,8 +181,10 @@ fn fors_sign_and_pk(
                 level[i] = slh_node_hash(
                     pub_seed,
                     b"WSLH_FND",
-                    (tree_addr << 8) ^ (t as u32),
-                    ((h_lvl as u32) << 16) ^ (i as u32),
+                    fors_addr,
+                    t as u32,
+                    h_lvl as u32,
+                    i as u32,
                     &level[i * 2],
                     &level[i * 2 + 1],
                 );
@@ -178,7 +198,7 @@ fn fors_sign_and_pk(
     let mut h_pk = WilisHash::new();
     h_pk.update(b"WSLH_FPK");
     h_pk.update(pub_seed);
-    h_pk.update(&tree_addr.to_le_bytes());
+    h_pk.update(&fors_addr.to_le_bytes());
     for r in &roots {
         h_pk.update(r);
     }
@@ -187,7 +207,7 @@ fn fors_sign_and_pk(
 
 fn fors_pk_from_sig(
     pub_seed: &[u8; HASH_BYTES],
-    tree_addr: u32,
+    fors_addr: u64,
     indices: &[usize; FORS_TREES],
     secrets: &[[u8; HASH_BYTES]; FORS_TREES],
     paths: &[[[u8; HASH_BYTES]; FORS_HEIGHT]; FORS_TREES],
@@ -195,10 +215,10 @@ fn fors_pk_from_sig(
     let mut h_pk = WilisHash::new();
     h_pk.update(b"WSLH_FPK");
     h_pk.update(pub_seed);
-    h_pk.update(&tree_addr.to_le_bytes());
+    h_pk.update(&fors_addr.to_le_bytes());
 
     for t in 0..FORS_TREES {
-        let mut cur = fors_leaf_hash(pub_seed, tree_addr, t, indices[t], &secrets[t]);
+        let mut cur = fors_leaf_hash(pub_seed, fors_addr, t, indices[t], &secrets[t]);
         let mut idx = indices[t];
         for h_lvl in 0..FORS_HEIGHT {
             let parent = idx >> 1;
@@ -207,8 +227,10 @@ fn fors_pk_from_sig(
                 slh_node_hash(
                     pub_seed,
                     b"WSLH_FND",
-                    (tree_addr << 8) ^ (t as u32),
-                    ((h_lvl as u32) << 16) ^ (parent as u32),
+                    fors_addr,
+                    t as u32,
+                    h_lvl as u32,
+                    parent as u32,
                     &cur,
                     sib,
                 )
@@ -216,8 +238,10 @@ fn fors_pk_from_sig(
                 slh_node_hash(
                     pub_seed,
                     b"WSLH_FND",
-                    (tree_addr << 8) ^ (t as u32),
-                    ((h_lvl as u32) << 16) ^ (parent as u32),
+                    fors_addr,
+                    t as u32,
+                    h_lvl as u32,
+                    parent as u32,
                     sib,
                     &cur,
                 )
@@ -229,42 +253,20 @@ fn fors_pk_from_sig(
     h_pk.finalize()
 }
 
-fn ht_leaf_pk(
-    sk_seed: &[u8; HASH_BYTES],
-    pub_seed: &[u8; HASH_BYTES],
-    layer: u8,
-    tree_idx: u32,
-    leaf_idx: u32,
-) -> [u8; HASH_BYTES] {
-    let addr = slh_leaf_addr(layer, tree_idx, leaf_idx);
-    let mut h_leaf = WilisHash::new();
-    h_leaf.update(b"WSIG_LF1");
-    h_leaf.update(pub_seed);
-    h_leaf.update(&addr.to_le_bytes());
-
-    for c in 0..WOTS_LEN {
-        let mut sk_c = crate::sign::wots::derive_wots_secret_elem(sk_seed, pub_seed, addr, c as u16);
-        let pk_c = wots_chain(sk_c, 0, WOTS_MAX_STEP, pub_seed, addr, c as u16);
-        zeroize_bytes(&mut sk_c);
-        h_leaf.update(&pk_c);
-    }
-    h_leaf.finalize()
-}
-
 fn ht_subtree_sign(
     sk_seed: &[u8; HASH_BYTES],
     pub_seed: &[u8; HASH_BYTES],
     layer: u8,
-    tree_idx: u32,
+    tree_idx: u64,
     leaf_idx: u32,
     msg_digest: &[u8; HASH_BYTES],
 ) -> ([[u8; HASH_BYTES]; WOTS_LEN], [[u8; HASH_BYTES]; SUBTREE_HEIGHT], [u8; HASH_BYTES]) {
-    let addr = slh_leaf_addr(layer, tree_idx, leaf_idx);
-    let wots_sig = wots_sign_digest(sk_seed, pub_seed, addr, msg_digest);
+    let sub_pub = derive_subtree_pub_seed(pub_seed, layer, tree_idx);
+    let wots_sig = wots_sign_digest(sk_seed, &sub_pub, leaf_idx, msg_digest);
 
     let mut level = [[0u8; HASH_BYTES]; SUBTREE_LEAVES];
     for l in 0..SUBTREE_LEAVES {
-        level[l] = ht_leaf_pk(sk_seed, pub_seed, layer, tree_idx, l as u32);
+        level[l] = compute_leaf_pk_hash(sk_seed, &sub_pub, l as u32);
     }
 
     let mut path = [[0u8; HASH_BYTES]; SUBTREE_HEIGHT];
@@ -277,8 +279,10 @@ fn ht_subtree_sign(
             level[i] = slh_node_hash(
                 pub_seed,
                 b"WSLH_HND",
-                ((layer as u32) << 16) ^ tree_idx,
-                ((h_lvl as u32) << 16) ^ (i as u32),
+                tree_idx,
+                layer as u32,
+                h_lvl as u32,
+                i as u32,
                 &level[i * 2],
                 &level[i * 2 + 1],
             );
@@ -294,11 +298,12 @@ fn ht_subtree_root(
     sk_seed: &[u8; HASH_BYTES],
     pub_seed: &[u8; HASH_BYTES],
     layer: u8,
-    tree_idx: u32,
+    tree_idx: u64,
 ) -> [u8; HASH_BYTES] {
+    let sub_pub = derive_subtree_pub_seed(pub_seed, layer, tree_idx);
     let mut level = [[0u8; HASH_BYTES]; SUBTREE_LEAVES];
     for l in 0..SUBTREE_LEAVES {
-        level[l] = ht_leaf_pk(sk_seed, pub_seed, layer, tree_idx, l as u32);
+        level[l] = compute_leaf_pk_hash(sk_seed, &sub_pub, l as u32);
     }
     let mut cur_len = SUBTREE_LEAVES;
     for h_lvl in 0..SUBTREE_HEIGHT {
@@ -307,8 +312,10 @@ fn ht_subtree_root(
             level[i] = slh_node_hash(
                 pub_seed,
                 b"WSLH_HND",
-                ((layer as u32) << 16) ^ tree_idx,
-                ((h_lvl as u32) << 16) ^ (i as u32),
+                tree_idx,
+                layer as u32,
+                h_lvl as u32,
+                i as u32,
                 &level[i * 2],
                 &level[i * 2 + 1],
             );
@@ -321,14 +328,14 @@ fn ht_subtree_root(
 fn ht_subtree_verify_root(
     pub_seed: &[u8; HASH_BYTES],
     layer: u8,
-    tree_idx: u32,
+    tree_idx: u64,
     leaf_idx: u32,
     msg_digest: &[u8; HASH_BYTES],
     wots_sig: &[[u8; HASH_BYTES]; WOTS_LEN],
     path: &[[u8; HASH_BYTES]; SUBTREE_HEIGHT],
 ) -> [u8; HASH_BYTES] {
-    let addr = slh_leaf_addr(layer, tree_idx, leaf_idx);
-    let mut cur = wots_recover_leaf_pk_hash(wots_sig, pub_seed, addr, msg_digest);
+    let sub_pub = derive_subtree_pub_seed(pub_seed, layer, tree_idx);
+    let mut cur = wots_recover_leaf_pk_hash(wots_sig, &sub_pub, leaf_idx, msg_digest);
     let mut idx = leaf_idx as usize;
     for h_lvl in 0..SUBTREE_HEIGHT {
         let parent = idx >> 1;
@@ -337,8 +344,10 @@ fn ht_subtree_verify_root(
             slh_node_hash(
                 pub_seed,
                 b"WSLH_HND",
-                ((layer as u32) << 16) ^ tree_idx,
-                ((h_lvl as u32) << 16) ^ (parent as u32),
+                tree_idx,
+                layer as u32,
+                h_lvl as u32,
+                parent as u32,
                 &cur,
                 sib,
             )
@@ -346,8 +355,10 @@ fn ht_subtree_verify_root(
             slh_node_hash(
                 pub_seed,
                 b"WSLH_HND",
-                ((layer as u32) << 16) ^ tree_idx,
-                ((h_lvl as u32) << 16) ^ (parent as u32),
+                tree_idx,
+                layer as u32,
+                h_lvl as u32,
+                parent as u32,
                 sib,
                 &cur,
             )
@@ -362,28 +373,27 @@ fn expand_msg_indices(
     pub_seed: &[u8; HASH_BYTES],
     root: &[u8; HASH_BYTES],
     message: &[u8],
-) -> ([usize; FORS_TREES], u32, u32) {
-    let mut xof = WilisXof::new(b"WSLH_HMSG_V1");
+) -> ([usize; FORS_TREES], u64) {
+    let mut xof = WilisXof::new(b"WSLH_HMSG_V2");
     xof.absorb(randomizer);
     xof.absorb(pub_seed);
     xof.absorb(root);
     xof.absorb(&(message.len() as u64).to_le_bytes());
     xof.absorb(message);
 
-    // 16 bytes for FORS indices (6 bits each) + 2 bytes for (tree_idx: 4b, leaf_idx: 4b)
-    let mut raw = [0u8; FORS_TREES + 2];
+    // 16 bytes for FORS indices (8 bits each, 0..256) + 8 bytes for full 64-bit hypertree address
+    let mut raw = [0u8; FORS_TREES + 8];
     xof.squeeze(&mut raw);
     let mut fors_idx = [0usize; FORS_TREES];
     for i in 0..FORS_TREES {
         fors_idx[i] = (raw[i] as usize) & (FORS_LEAVES - 1);
     }
-    let tree_idx = (raw[FORS_TREES] as u32) & ((SUBTREE_LEAVES as u32) - 1);
-    let leaf_idx = (raw[FORS_TREES + 1] as u32) & ((SUBTREE_LEAVES as u32) - 1);
-    (fors_idx, tree_idx, leaf_idx)
+    let full_addr = u64::from_le_bytes(raw[FORS_TREES..FORS_TREES + 8].try_into().expect("8 bytes"));
+    (fors_idx, full_addr)
 }
 
 impl SlhSecretKey {
-    /// Generates a fresh stateless post-quantum `WilisSLH` keypair (unlimited signatures).
+    /// Generates a fresh stateless post-quantum `WilisSLH` keypair (`2^64` FORS instances).
     pub fn generate() -> Result<(Self, SlhPublicKey)> {
         let mut sk_seed = [0u8; HASH_BYTES];
         let mut sk_prf = [0u8; HASH_BYTES];
@@ -399,7 +409,7 @@ impl SlhSecretKey {
             return Err(e);
         }
 
-        let root = ht_subtree_root(&sk_seed, &pub_seed, (HT_LAYERS - 1) as u8, 0);
+        let root = ht_subtree_root(&sk_seed, &pub_seed, (HT_LAYERS - 1) as u8, 0u64);
         let pk = SlhPublicKey { pub_seed, root };
         let sk = Self {
             sk_seed,
@@ -432,26 +442,43 @@ impl SlhSecretKey {
         let randomizer = prf.finalize();
         zeroize_bytes(&mut opt_rand);
 
-        let (fors_idx, tree_idx, leaf_idx) =
+        let (fors_idx, full_addr) =
             expand_msg_indices(&randomizer, &self.pub_seed, &self.root, message);
-        let tree_addr = (tree_idx << 4) | leaf_idx;
 
-        let (fors_secrets, fors_paths, fors_pk) =
-            fors_sign_and_pk(&self.sk_seed, &self.pub_seed, tree_addr, &fors_idx);
+        let (fors_secrets, fors_paths, mut current_root) =
+            fors_sign_and_pk(&self.sk_seed, &self.pub_seed, full_addr, &fors_idx);
 
-        // Layer 0 signs FORS public key at (tree_idx, leaf_idx)
-        let (wots0, path0, root0) =
-            ht_subtree_sign(&self.sk_seed, &self.pub_seed, 0, tree_idx, leaf_idx, &fors_pk);
-        // Layer 1 (top) signs Layer-0 root at (0, tree_idx)
-        let (wots1, path1, _top_root) =
-            ht_subtree_sign(&self.sk_seed, &self.pub_seed, 1, 0, tree_idx, &root0);
+        let mut ht_wots = [[[0u8; HASH_BYTES]; WOTS_LEN]; HT_LAYERS];
+        let mut ht_paths = [[[0u8; HASH_BYTES]; SUBTREE_HEIGHT]; HT_LAYERS];
+
+        for layer in 0..HT_LAYERS {
+            let shift_leaf = SUBTREE_HEIGHT * layer;
+            let leaf_idx = ((full_addr >> shift_leaf) & ((SUBTREE_LEAVES as u64) - 1)) as u32;
+            let shift_tree = SUBTREE_HEIGHT * (layer + 1);
+            let tree_idx = if shift_tree >= 64 {
+                0u64
+            } else {
+                full_addr >> shift_tree
+            };
+            let (wots_sig, auth_path, next_root) = ht_subtree_sign(
+                &self.sk_seed,
+                &self.pub_seed,
+                layer as u8,
+                tree_idx,
+                leaf_idx,
+                &current_root,
+            );
+            ht_wots[layer] = wots_sig;
+            ht_paths[layer] = auth_path;
+            current_root = next_root;
+        }
 
         Ok(SlhSignature {
             randomizer,
             fors_secrets,
             fors_paths,
-            ht_wots: [wots0, wots1],
-            ht_paths: [path0, path1],
+            ht_wots,
+            ht_paths,
         })
     }
 
@@ -488,7 +515,7 @@ impl SlhSecretKey {
         let pub_seed: [u8; HASH_BYTES] = body[68..100].try_into().expect("32 bytes");
         let root: [u8; HASH_BYTES] = body[100..132].try_into().expect("32 bytes");
 
-        let expected_root = ht_subtree_root(&sk_seed, &pub_seed, (HT_LAYERS - 1) as u8, 0);
+        let expected_root = ht_subtree_root(&sk_seed, &pub_seed, (HT_LAYERS - 1) as u8, 0u64);
         if !ct_eq(&root, &expected_root) {
             zeroize_bytes(&mut sk_seed);
             zeroize_bytes(&mut sk_prf);
@@ -512,36 +539,36 @@ impl SlhSecretKey {
 impl SlhPublicKey {
     /// Verifies a stateless `WLSG` signature over `message` in constant time.
     pub fn verify(&self, message: &[u8], sig: &SlhSignature) -> bool {
-        let (fors_idx, tree_idx, leaf_idx) =
+        let (fors_idx, full_addr) =
             expand_msg_indices(&sig.randomizer, &self.pub_seed, &self.root, message);
-        let tree_addr = (tree_idx << 4) | leaf_idx;
 
-        let fors_pk = fors_pk_from_sig(
+        let mut current_root = fors_pk_from_sig(
             &self.pub_seed,
-            tree_addr,
+            full_addr,
             &fors_idx,
             &sig.fors_secrets,
             &sig.fors_paths,
         );
-        let root0 = ht_subtree_verify_root(
-            &self.pub_seed,
-            0,
-            tree_idx,
-            leaf_idx,
-            &fors_pk,
-            &sig.ht_wots[0],
-            &sig.ht_paths[0],
-        );
-        let recovered_top = ht_subtree_verify_root(
-            &self.pub_seed,
-            1,
-            0,
-            tree_idx,
-            &root0,
-            &sig.ht_wots[1],
-            &sig.ht_paths[1],
-        );
-        ct_eq(&recovered_top, &self.root)
+        for layer in 0..HT_LAYERS {
+            let shift_leaf = SUBTREE_HEIGHT * layer;
+            let leaf_idx = ((full_addr >> shift_leaf) & ((SUBTREE_LEAVES as u64) - 1)) as u32;
+            let shift_tree = SUBTREE_HEIGHT * (layer + 1);
+            let tree_idx = if shift_tree >= 64 {
+                0u64
+            } else {
+                full_addr >> shift_tree
+            };
+            current_root = ht_subtree_verify_root(
+                &self.pub_seed,
+                layer as u8,
+                tree_idx,
+                leaf_idx,
+                &current_root,
+                &sig.ht_wots[layer],
+                &sig.ht_paths[layer],
+            );
+        }
+        ct_eq(&current_root, &self.root)
     }
 
     /// Serializes to canonical `WLP1` bytes (`100` bytes).
@@ -577,7 +604,7 @@ impl SlhPublicKey {
 }
 
 impl SlhSignature {
-    /// Serializes the signature to canonical `WLSG` v1 bytes (`8,165` bytes).
+    /// Serializes the signature to canonical `WLSG` v1 bytes (`40,997` bytes).
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(SLH_SIG_BYTES);
         out.extend_from_slice(&SLH_SIG_MAGIC);

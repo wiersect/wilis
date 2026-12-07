@@ -6,6 +6,6 @@
 pub mod channel;
 
 pub use channel::{
-    recv_file_over_tcp, recv_file_pake, send_file_over_tcp, send_file_pake, PqTcpChannel,
-    ReceivedFileSummary, SentFileSummary,
+    recv_file_over_tcp, recv_file_pake, send_file_over_tcp, send_file_over_tcp_persisted,
+    send_file_pake, PqTcpChannel, ReceivedFileSummary, SentFileSummary,
 };

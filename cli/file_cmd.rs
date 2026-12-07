@@ -27,6 +27,8 @@ use crate::utils::zeroize::{
     create_unique_temp_file, paths_refer_to_same_file, write_atomic_file, zeroize_bytes,
 };
 
+const MAX_V1_CONTAINER_BYTES: u64 = 64 * 1024 * 1024;
+
 fn encrypt_reader_to_writer<R: Read, W: Write>(
     auth: &AuthInput,
     aad: &str,
@@ -254,7 +256,15 @@ fn decrypt_from_source<R: Read>(
     match version {
         FORMAT_VERSION => {
             let mut container = Vec::new();
-            reader.read_to_end(&mut container)?;
+            reader
+                .by_ref()
+                .take(MAX_V1_CONTAINER_BYTES + 1)
+                .read_to_end(&mut container)?;
+            if container.len() as u64 > MAX_V1_CONTAINER_BYTES {
+                return Err(WilisError::InvalidFormat(
+                    "WILS v1 container exceeds 64 MiB safety limit (use WILS v2 streaming for large files)".into(),
+                ));
+            }
             let mut plaintext = match auth {
                 AuthInput::Passphrase {
                     passphrase,

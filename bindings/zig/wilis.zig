@@ -1,4 +1,4 @@
-// Wilis v0.7.0 — Zero-Dependency Zig Bindings (All 33 C-ABI exports)
+// Wilis v0.7.1 — Zero-Dependency Zig Bindings (All 35 C-ABI exports)
 //
 // Test with Zig 0.13+ after `cargo build --release`:
 //   zig test bindings/zig/wilis.zig -Ltarget/release -lwilis -rpath target/release
@@ -23,8 +23,8 @@ pub const SIGN_MAX_SIG_BYTES: usize = 2506;
 
 pub const SLH_PK_BYTES: usize = 100;
 pub const SLH_SK_BYTES: usize = 164;
-pub const SLH_SIG_BYTES: usize = 8165;
-pub const SIGNCRYPT_OVERHEAD: usize = 9894;
+pub const SLH_SIG_BYTES: usize = 40997;
+pub const SIGNCRYPT_OVERHEAD: usize = 42726;
 
 pub const OK: i32 = 0;
 pub const ERR_INVALID_ARG: i32 = -1;
@@ -56,6 +56,8 @@ pub const c = struct {
     pub extern "c" fn wilis_aead_open(key_32: *const [KEY_BYTES]u8, nonce_24: *const [NONCE_BYTES]u8, aad: ?[*]const u8, aad_len: usize, ct: ?[*]const u8, ct_len: usize, tag_32: *const [TAG_BYTES]u8, pt_out: ?[*]u8) i32;
     pub extern "c" fn wilis_siv_seal(key_32: *const [KEY_BYTES]u8, aad: ?[*]const u8, aad_len: usize, pt: ?[*]const u8, pt_len: usize, ct_out: ?[*]u8, siv_tag_64_out: *[SIV_TAG_BYTES]u8) i32;
     pub extern "c" fn wilis_siv_open(key_32: *const [KEY_BYTES]u8, aad: ?[*]const u8, aad_len: usize, ct: ?[*]const u8, ct_len: usize, siv_tag_64: *const [SIV_TAG_BYTES]u8, pt_out: ?[*]u8) i32;
+    pub extern "c" fn wilis_siv_seal_nonce(key_32: *const [KEY_BYTES]u8, nonce_24: *const [NONCE_BYTES]u8, aad: ?[*]const u8, aad_len: usize, pt: ?[*]const u8, pt_len: usize, ct_out: ?[*]u8, siv_tag_64_out: *[SIV_TAG_BYTES]u8) i32;
+    pub extern "c" fn wilis_siv_open_nonce(key_32: *const [KEY_BYTES]u8, nonce_24: *const [NONCE_BYTES]u8, aad: ?[*]const u8, aad_len: usize, ct: ?[*]const u8, ct_len: usize, siv_tag_64: *const [SIV_TAG_BYTES]u8, pt_out: ?[*]u8) i32;
 
     pub extern "c" fn wilis_kdf_derive(pass: ?[*]const u8, pass_len: usize, salt_24: *const [SALT_BYTES]u8, memory_blocks: u32, passes: u32, key_32_out: *[KEY_BYTES]u8) i32;
     pub extern "c" fn wilis_kdf_parallel_derive(pass: ?[*]const u8, pass_len: usize, salt_24: *const [SALT_BYTES]u8, memory_blocks: u32, passes: u32, lanes: u32, key_32_out: *[KEY_BYTES]u8) i32;
@@ -173,6 +175,18 @@ pub fn sivOpen(key: *const [KEY_BYTES]u8, aad: []const u8, ct: []const u8, siv_t
     try check(c.wilis_siv_open(key, cptr(aad), aad.len, cptr(ct), ct.len, siv_tag, mptr(pt_out)));
 }
 
+pub fn sivSealNonce(key: *const [KEY_BYTES]u8, nonce: *const [NONCE_BYTES]u8, aad: []const u8, pt: []const u8, ct_out: []u8) Error![SIV_TAG_BYTES]u8 {
+    if (ct_out.len != pt.len) return Error.InvalidArg;
+    var tag: [SIV_TAG_BYTES]u8 = undefined;
+    try check(c.wilis_siv_seal_nonce(key, nonce, cptr(aad), aad.len, cptr(pt), pt.len, mptr(ct_out), &tag));
+    return tag;
+}
+
+pub fn sivOpenNonce(key: *const [KEY_BYTES]u8, nonce: *const [NONCE_BYTES]u8, aad: []const u8, ct: []const u8, siv_tag: *const [SIV_TAG_BYTES]u8, pt_out: []u8) Error!void {
+    if (pt_out.len != ct.len) return Error.InvalidArg;
+    try check(c.wilis_siv_open_nonce(key, nonce, cptr(aad), aad.len, cptr(ct), ct.len, siv_tag, mptr(pt_out)));
+}
+
 pub fn kdfDerive(pass: []const u8, salt: *const [SALT_BYTES]u8, memory_blocks: u32, passes: u32) Error![KEY_BYTES]u8 {
     var key: [KEY_BYTES]u8 = undefined;
     try check(c.wilis_kdf_derive(cptr(pass), pass.len, salt, memory_blocks, passes, &key));
@@ -268,15 +282,17 @@ pub fn unsigncrypt(allocator: std.mem.Allocator, sender_slh_pk: *const [SLH_PK_B
     if (rc0 != ERR_BUF_TOO_SMALL) try check(rc0);
     const buf = try allocator.alloc(u8, needed);
     errdefer allocator.free(buf);
+    errdefer _ = c.wilis_zeroize(mptr(buf), buf.len);
     var actual: usize = 0;
     try check(c.wilis_unsigncrypt(sender_slh_pk, recipient_kem_sk, cptr(aad), aad.len, cptr(packet), packet.len, mptr(buf), buf.len, &actual));
+    if (actual < buf.len) _ = c.wilis_zeroize(mptr(buf[actual..]), buf.len - actual);
     return allocator.realloc(buf, actual);
 }
 
 pub const TotpResult = struct { code: [11]u8, code_len: usize, remaining: u64 };
 
 pub fn totpAt(secret: []const u8, unix_secs: u64, period: u64, digits: u32) Error!TotpResult {
-    if (digits < 4 or digits > 10) return Error.InvalidArg;
+    if (digits < 6 or digits > 8) return Error.InvalidArg;
     var res = TotpResult{ .code = [_]u8{0} ** 11, .code_len = digits, .remaining = 0 };
     try check(c.wilis_totp_at(cptr(secret), secret.len, unix_secs, period, digits, &res.code, res.code.len, &res.remaining));
     return res;
@@ -299,8 +315,10 @@ pub fn fpeDecrypt(allocator: std.mem.Allocator, key: *const [KEY_BYTES]u8, tweak
     if (rc0 != ERR_BUF_TOO_SMALL and rc0 != OK) try check(rc0);
     const buf = try allocator.alloc(u8, needed);
     errdefer allocator.free(buf);
+    errdefer _ = c.wilis_zeroize(mptr(buf), buf.len);
     var actual: usize = 0;
     try check(c.wilis_fpe_decrypt(key, cptr(tweak), tweak.len, cptr(alphabet), alphabet.len, cptr(ct), ct.len, mptr(buf), buf.len, &actual));
+    if (actual < buf.len) _ = c.wilis_zeroize(mptr(buf[actual..]), buf.len - actual);
     return allocator.realloc(buf, actual);
 }
 
@@ -310,8 +328,10 @@ pub fn mnemonicEncode(allocator: std.mem.Allocator, secret: []const u8) Error![]
     if (rc0 != ERR_BUF_TOO_SMALL and rc0 != OK) try check(rc0);
     const buf = try allocator.alloc(u8, needed);
     errdefer allocator.free(buf);
+    errdefer _ = c.wilis_zeroize(mptr(buf), buf.len);
     var actual: usize = 0;
     try check(c.wilis_mnemonic_encode(cptr(secret), secret.len, mptr(buf), buf.len, &actual));
+    if (actual < buf.len) _ = c.wilis_zeroize(mptr(buf[actual..]), buf.len - actual);
     return allocator.realloc(buf, actual);
 }
 
@@ -321,8 +341,10 @@ pub fn mnemonicDecode(allocator: std.mem.Allocator, phrase: []const u8) Error![]
     if (rc0 != ERR_BUF_TOO_SMALL and rc0 != OK) try check(rc0);
     const buf = try allocator.alloc(u8, needed);
     errdefer allocator.free(buf);
+    errdefer _ = c.wilis_zeroize(mptr(buf), buf.len);
     var actual: usize = 0;
     try check(c.wilis_mnemonic_decode(cptr(phrase), phrase.len, mptr(buf), buf.len, &actual));
+    if (actual < buf.len) _ = c.wilis_zeroize(mptr(buf[actual..]), buf.len - actual);
     return allocator.realloc(buf, actual);
 }
 
@@ -351,7 +373,7 @@ pub fn lzDecompress(allocator: std.mem.Allocator, compressed: []const u8, max_ou
 
 test "wilis core roundtrips" {
     const alloc = std.testing.allocator;
-    try std.testing.expectEqualStrings("0.7.0", version());
+    try std.testing.expectEqualStrings("0.7.1", version());
     var key: [KEY_BYTES]u8 = undefined;
     var nonce: [NONCE_BYTES]u8 = undefined;
     try randomBytes(&key);
@@ -362,6 +384,11 @@ test "wilis core roundtrips" {
     var dec: [pt.len]u8 = undefined;
     try aeadOpen(&key, &nonce, "aad", &ct, &tag, &dec);
     try std.testing.expect(try ctEq(pt, &dec));
+    var sct: [pt.len]u8 = undefined;
+    const stag = try sivSealNonce(&key, &nonce, "aad", pt, &sct);
+    var sdec: [pt.len]u8 = undefined;
+    try sivOpenNonce(&key, &nonce, "aad", &sct, &stag, &sdec);
+    try std.testing.expect(try ctEq(pt, &sdec));
     const phrase = try mnemonicEncode(alloc, &key);
     defer alloc.free(phrase);
     const back = try mnemonicDecode(alloc, phrase);

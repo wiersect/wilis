@@ -1,19 +1,20 @@
-//! C-ABI exported cryptographic functions for `libwilis` v0.5.0.
+//! C-ABI exported cryptographic functions for `libwilis` v0.7.1 (`35` exported functions).
 //!
 //! Safety & hardening guarantees:
 //! - Every `extern "C"` boundary catches Rust panics via `std::panic::catch_unwind`
-//!   so panics never unwind across C/Python FFI (preventing UB).
+//!   so panics never unwind across C/C++/Python/Go/JVM/JS FFI (preventing UB).
 //! - Rejects null pointers (unless paired with `len == 0`) and lengths `> isize::MAX`
 //!   (preventing Rust slice precondition UB).
 //! - Explicitly finishes reading input slices before writing output buffers so
-//!   in-place AEAD / hash / MAC / XOF calls do not alias `&[u8]` and `&mut [u8]`.
-//! - Rejects overlapping output buffers in multi-output KEM functions.
+//!   in-place AEAD / SIV / hash / MAC / XOF calls do not alias `&[u8]` and `&mut [u8]`.
+//! - Rejects overlapping output buffers in multi-output KEM / signature functions.
 //!
 //! Return codes:
 //! - `0`: Success (`WILIS_OK`)
 //! - `-1`: Null pointer or invalid argument (`WILIS_ERR_INVALID_ARG`)
 //! - `-2`: Authentication / verification failed (`WILIS_ERR_AUTH_FAILED`)
 //! - `-3`: OS CSPRNG or internal failure (`WILIS_ERR_INTERNAL`)
+//! - `-4`: Caller-supplied output buffer too small; required length written to `*_len_out` (`WILIS_ERR_BUF_TOO_SMALL`)
 
 use core::slice;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -45,6 +46,12 @@ pub const WILIS_ERR_INVALID_ARG: i32 = -1;
 pub const WILIS_ERR_AUTH_FAILED: i32 = -2;
 pub const WILIS_ERR_INTERNAL: i32 = -3;
 pub const WILIS_ERR_BUF_TOO_SMALL: i32 = -4;
+
+pub const WILIS_KDF_INTERACTIVE_BLOCKS: u32 = 349_520;
+pub const WILIS_KDF_INTERACTIVE_PASSES: u32 = 3;
+pub const WILIS_SIGN_DEFAULT_HEIGHT: u8 = 6;
+pub const WILIS_SIGNCRYPT_OVERHEAD: usize =
+    4 + 1 + KEM_CT_BYTES + NONCE_BYTES + SLH_SIG_BYTES + TAG_BYTES;
 
 #[inline]
 fn ffi_guard<F: FnOnce() -> i32>(f: F) -> i32 {
@@ -555,8 +562,12 @@ pub unsafe extern "C" fn wilis_sign_keygen(
 /// `sk_inout` in place with the incremented leaf counter and writing the `WSIG` v1 signature
 /// to `sig_out[..*sig_len_out]`.
 ///
+/// Supports two-call sizing: passing `(sig_out = NULL, sig_cap = 0)` or a buffer smaller than
+/// the required signature size writes the exact required byte count into `*sig_len_out` and
+/// returns `WILIS_ERR_BUF_TOO_SMALL` (`-4`) WITHOUT advancing `sk_inout`.
+///
 /// # Safety
-/// - `sk_inout` (`137` B), `sig_out` (`sig_cap` B), and `sig_len_out` must be valid and non-overlapping.
+/// - `sk_inout` (`137` B) and `sig_len_out` must be valid, non-overlapping pointers.
 #[no_mangle]
 pub unsafe extern "C" fn wilis_sign_message(
     sk_inout: *mut u8,
@@ -568,16 +579,20 @@ pub unsafe extern "C" fn wilis_sign_message(
 ) -> i32 {
     ffi_guard(|| {
         if sk_inout.is_null()
-            || sig_out.is_null()
-            || sig_len_out.is_null()
-            || !valid_slice_len(sig_cap)
-            || ranges_overlap(sk_inout, SIGN_SK_BYTES, sig_out, sig_cap)
+            || !valid_var_out_args(sig_out, sig_cap, sig_len_out)
+            || ranges_overlap(
+                sk_inout,
+                SIGN_SK_BYTES,
+                sig_len_out as *const u8,
+                core::mem::size_of::<usize>(),
+            )
+            || (!sig_out.is_null() && ranges_overlap(sk_inout, SIGN_SK_BYTES, sig_out, sig_cap))
         {
             return WILIS_ERR_INVALID_ARG;
         }
         if msg_len > 0
             && (ranges_overlap(msg, msg_len, sk_inout, SIGN_SK_BYTES)
-                || ranges_overlap(msg, msg_len, sig_out, sig_cap))
+                || (!sig_out.is_null() && ranges_overlap(msg, msg_len, sig_out, sig_cap)))
         {
             return WILIS_ERR_INVALID_ARG;
         }
@@ -591,13 +606,20 @@ pub unsafe extern "C" fn wilis_sign_message(
                 Ok(k) => k,
                 Err(_) => return WILIS_ERR_INVALID_ARG,
             };
-            let expected_sig_len = 10 + HASH_BYTES + (67 + sk.verifying_key().height as usize) * HASH_BYTES;
-            if sig_cap < expected_sig_len {
+            if sk.remaining_signatures() == 0 {
+                *sig_len_out = 0;
                 return WILIS_ERR_INVALID_ARG;
+            }
+            let expected_sig_len =
+                10 + HASH_BYTES + (67 + sk.verifying_key().height as usize) * HASH_BYTES;
+            *sig_len_out = expected_sig_len;
+            if sig_out.is_null() || sig_cap < expected_sig_len {
+                return WILIS_ERR_BUF_TOO_SMALL;
             }
             match sk.sign(msg_slice) {
                 Ok(sig) => Ok((sk.to_bytes(), sig.to_bytes())),
-                Err(_) => Err(()),
+                Err(crate::error::WilisError::InvalidKey(_)) => Err(WILIS_ERR_INVALID_ARG),
+                Err(_) => Err(WILIS_ERR_INTERNAL),
             }
         };
 
@@ -609,9 +631,9 @@ pub unsafe extern "C" fn wilis_sign_message(
                 *sig_len_out = sig_bytes.len();
                 WILIS_OK
             }
-            Err(()) => {
+            Err(code) => {
                 *sig_len_out = 0;
-                WILIS_ERR_INTERNAL
+                code
             }
         }
     })
@@ -686,8 +708,12 @@ pub unsafe extern "C" fn wilis_tree_hash_256(
     })
 }
 
-/// Nonce-misuse-resistant `WilisAEAD-SIV` encryption (deterministic synthetic 64-byte SIV tag).
+/// Deterministic zero-nonce `WilisAEAD-SIV` encryption (synthetic 64-byte SIV tag).
 /// Supports in-place encryption (`ct_out == pt`).
+///
+/// Note: Because this wrapper uses a fixed all-zero nonce, identical `(key, aad, pt)` inputs
+/// produce identical ciphertexts. For randomized IND-CPA encryption with nonce-misuse resistance,
+/// use [`wilis_siv_seal_nonce`] with a fresh 24-byte nonce.
 ///
 /// # Safety
 /// - `key_32` (`32` B) and `siv_tag_64_out` (`64` B) must be valid pointers.
@@ -701,8 +727,66 @@ pub unsafe extern "C" fn wilis_siv_seal(
     ct_out: *mut u8,
     siv_tag_64_out: *mut u8,
 ) -> i32 {
+    let zero_nonce = [0u8; NONCE_BYTES];
+    wilis_siv_seal_nonce(
+        key_32,
+        zero_nonce.as_ptr(),
+        aad,
+        aad_len,
+        pt,
+        pt_len,
+        ct_out,
+        siv_tag_64_out,
+    )
+}
+
+/// Authenticates and decrypts deterministic zero-nonce `WilisAEAD-SIV` ciphertext
+/// (supports in-place `pt_out == ct`). For explicit-nonce SIV, use [`wilis_siv_open_nonce`].
+///
+/// # Safety
+/// - `key_32` (`32` B) and `siv_tag_64` (`64` B) must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn wilis_siv_open(
+    key_32: *const u8,
+    aad: *const u8,
+    aad_len: usize,
+    ct: *const u8,
+    ct_len: usize,
+    siv_tag_64: *const u8,
+    pt_out: *mut u8,
+) -> i32 {
+    let zero_nonce = [0u8; NONCE_BYTES];
+    wilis_siv_open_nonce(
+        key_32,
+        zero_nonce.as_ptr(),
+        aad,
+        aad_len,
+        ct,
+        ct_len,
+        siv_tag_64,
+        pt_out,
+    )
+}
+
+/// Nonce-misuse-resistant `WilisAEAD-SIV` encryption with an explicit 24-byte `nonce_24`
+/// (provides randomized IND-CPA security when nonces are unique AND graceful degradation
+/// to deterministic SIV if a nonce is ever accidentally reused). Supports in-place (`ct_out == pt`).
+///
+/// # Safety
+/// - `key_32` (`32` B), `nonce_24` (`24` B), and `siv_tag_64_out` (`64` B) must be valid pointers.
+#[no_mangle]
+pub unsafe extern "C" fn wilis_siv_seal_nonce(
+    key_32: *const u8,
+    nonce_24: *const u8,
+    aad: *const u8,
+    aad_len: usize,
+    pt: *const u8,
+    pt_len: usize,
+    ct_out: *mut u8,
+    siv_tag_64_out: *mut u8,
+) -> i32 {
     ffi_guard(|| {
-        if key_32.is_null() || siv_tag_64_out.is_null() {
+        if key_32.is_null() || nonce_24.is_null() || siv_tag_64_out.is_null() {
             return WILIS_ERR_INVALID_ARG;
         }
         if !valid_slice_len(pt_len) || (pt_len > 0 && ct_out.is_null()) {
@@ -723,7 +807,10 @@ pub unsafe extern "C" fn wilis_siv_seal(
             let mut key: [u8; KEY_BYTES] = slice::from_raw_parts(key_32, KEY_BYTES)
                 .try_into()
                 .expect("32 bytes");
-            let r = siv_seal(&key, &[0u8; NONCE_BYTES], aad_slice, pt_slice);
+            let nonce: [u8; NONCE_BYTES] = slice::from_raw_parts(nonce_24, NONCE_BYTES)
+                .try_into()
+                .expect("24 bytes");
+            let r = siv_seal(&key, &nonce, aad_slice, pt_slice);
             zeroize_bytes(&mut key);
             r
         };
@@ -735,13 +822,14 @@ pub unsafe extern "C" fn wilis_siv_seal(
     })
 }
 
-/// Authenticates and decrypts `WilisAEAD-SIV` ciphertext (supports in-place `pt_out == ct`).
+/// Authenticates and decrypts explicit-nonce `WilisAEAD-SIV` ciphertext (supports in-place `pt_out == ct`).
 ///
 /// # Safety
-/// - `key_32` (`32` B) and `siv_tag_64` (`64` B) must be valid pointers.
+/// - `key_32` (`32` B), `nonce_24` (`24` B), and `siv_tag_64` (`64` B) must be valid pointers.
 #[no_mangle]
-pub unsafe extern "C" fn wilis_siv_open(
+pub unsafe extern "C" fn wilis_siv_open_nonce(
     key_32: *const u8,
+    nonce_24: *const u8,
     aad: *const u8,
     aad_len: usize,
     ct: *const u8,
@@ -750,7 +838,7 @@ pub unsafe extern "C" fn wilis_siv_open(
     pt_out: *mut u8,
 ) -> i32 {
     ffi_guard(|| {
-        if key_32.is_null() || siv_tag_64.is_null() {
+        if key_32.is_null() || nonce_24.is_null() || siv_tag_64.is_null() {
             return WILIS_ERR_INVALID_ARG;
         }
         if !valid_slice_len(ct_len) || (ct_len > 0 && pt_out.is_null()) {
@@ -768,10 +856,13 @@ pub unsafe extern "C" fn wilis_siv_open(
             let mut key: [u8; KEY_BYTES] = slice::from_raw_parts(key_32, KEY_BYTES)
                 .try_into()
                 .expect("32 bytes");
+            let nonce: [u8; NONCE_BYTES] = slice::from_raw_parts(nonce_24, NONCE_BYTES)
+                .try_into()
+                .expect("24 bytes");
             let tag: [u8; SIV_TAG_BYTES] = slice::from_raw_parts(siv_tag_64, SIV_TAG_BYTES)
                 .try_into()
                 .expect("64 bytes");
-            let r = siv_open(&key, &[0u8; NONCE_BYTES], aad_slice, ct_slice, &tag);
+            let r = siv_open(&key, &nonce, aad_slice, ct_slice, &tag);
             zeroize_bytes(&mut key);
             r
         };
@@ -823,10 +914,10 @@ pub unsafe extern "C" fn wilis_slh_keygen(pk_out: *mut u8, sk_out: *mut u8) -> i
     })
 }
 
-/// Statelessly signs `msg[..msg_len]` with a `WLS1` secret key (`164` B) into `sig_out` (`8,165` B).
+/// Statelessly signs `msg[..msg_len]` with a `WLS1` secret key (`164` B) into `sig_out` (`40,997` B).
 ///
 /// # Safety
-/// - `sk` (`164` B) and `sig_out` (`8,165` B) must be valid pointers.
+/// - `sk` (`164` B) and `sig_out` (`40,997` B) must be valid pointers.
 #[no_mangle]
 pub unsafe extern "C" fn wilis_slh_sign(
     sk: *const u8,
@@ -862,10 +953,10 @@ pub unsafe extern "C" fn wilis_slh_sign(
     })
 }
 
-/// Verifies a stateless `WLSG` signature (`8,165` B) over `msg[..msg_len]` using `pk` (`100` B).
+/// Verifies a stateless `WLSG` signature (`40,997` B) over `msg[..msg_len]` using `pk` (`100` B).
 ///
 /// # Safety
-/// - `pk` (`100` B) and `sig` (`8,165` B) must be valid readable buffers.
+/// - `pk` (`100` B) and `sig` (`40,997` B) must be valid readable buffers.
 #[no_mangle]
 pub unsafe extern "C" fn wilis_slh_verify(
     pk: *const u8,
@@ -1033,7 +1124,10 @@ unsafe fn write_var_output(
 }
 
 /// Post-Quantum Signcryption (`WPSC` v1: `WilisKEM` + `WilisSLH` + `WilisAEAD`).
-/// Writes required output length (`9894 + pt_len`) into `*out_len_out`.
+/// Writes required output length (`42,726 + pt_len`) into `*out_len_out`.
+///
+/// Size-query calls (`out == NULL && out_cap == 0` or `out_cap < needed`) return
+/// `WILIS_ERR_BUF_TOO_SMALL` in `O(1)` after validating keys without executing KEM/SLH twice.
 ///
 /// # Safety
 /// - `sender_slh_sk` (`164` B), `recipient_kem_pk` (`1284` B), and `out_len_out` must be valid.
@@ -1056,6 +1150,13 @@ pub unsafe extern "C" fn wilis_signcrypt(
         {
             return WILIS_ERR_INVALID_ARG;
         }
+        let needed = match WILIS_SIGNCRYPT_OVERHEAD.checked_add(pt_len) {
+            Some(n) if valid_slice_len(n) => n,
+            _ => {
+                *out_len_out = 0;
+                return WILIS_ERR_INVALID_ARG;
+            }
+        };
         let packet_res = {
             let aad_slice = match read_slice(aad, aad_len) {
                 Some(s) => s,
@@ -1073,6 +1174,10 @@ pub unsafe extern "C" fn wilis_signcrypt(
                 Ok(k) => k,
                 Err(_) => return WILIS_ERR_INVALID_ARG,
             };
+            if out.is_null() || out_cap < needed {
+                *out_len_out = needed;
+                return WILIS_ERR_BUF_TOO_SMALL;
+            }
             signcrypt(&sk, &pk, pt_slice, aad_slice)
         };
         match packet_res {

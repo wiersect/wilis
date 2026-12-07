@@ -1,5 +1,5 @@
 /*
- * Wilis v0.7.0 — Zero-Dependency C++17 Header-Only RAII Wrapper over libwilis (33 functions)
+ * Wilis v0.7.1 — Zero-Dependency C++17 Header-Only RAII Wrapper over libwilis (35 functions)
  *
  * Compile example:
  *   c++ -std=c++17 -Wall -Wextra -Werror -Iinclude app.cpp -Ltarget/release -lwilis -Wl,-rpath,target/release -o app
@@ -196,7 +196,28 @@ inline Bytes siv_open(const Key &key, const Bytes &aad, const Bytes &ct, const S
     return pt;
 }
 
-inline Key kdf_derive(const Bytes &pass, const Salt &salt, uint32_t memory_blocks, uint32_t passes) {
+inline std::pair<Bytes, SivTag> siv_seal_nonce(const Key &key, const Nonce &nonce, const Bytes &aad, const Bytes &pt) {
+    Bytes ct(pt.size());
+    SivTag tag{};
+    detail::check_rc(
+        wilis_siv_seal_nonce(key.data(), nonce.data(), detail::ptr_or_null(aad), aad.size(),
+                             detail::ptr_or_null(pt), pt.size(), detail::mut_or_null(ct), tag.data()),
+        "wilis_siv_seal_nonce");
+    return {std::move(ct), tag};
+}
+
+inline Bytes siv_open_nonce(const Key &key, const Nonce &nonce, const Bytes &aad, const Bytes &ct, const SivTag &tag) {
+    Bytes pt(ct.size());
+    detail::check_rc(
+        wilis_siv_open_nonce(key.data(), nonce.data(), detail::ptr_or_null(aad), aad.size(),
+                             detail::ptr_or_null(ct), ct.size(), tag.data(), detail::mut_or_null(pt)),
+        "wilis_siv_open_nonce");
+    return pt;
+}
+
+inline Key kdf_derive(const Bytes &pass, const Salt &salt,
+                      uint32_t memory_blocks = WILIS_KDF_INTERACTIVE_BLOCKS,
+                      uint32_t passes = WILIS_KDF_INTERACTIVE_PASSES) {
     Key out{};
     detail::check_rc(
         wilis_kdf_derive(detail::ptr_or_null(pass), pass.size(), salt.data(), memory_blocks, passes, out.data()),
@@ -204,8 +225,10 @@ inline Key kdf_derive(const Bytes &pass, const Salt &salt, uint32_t memory_block
     return out;
 }
 
-inline Key kdf_parallel_derive(const Bytes &pass, const Salt &salt, uint32_t memory_blocks, uint32_t passes,
-                               uint32_t lanes) {
+inline Key kdf_parallel_derive(const Bytes &pass, const Salt &salt,
+                               uint32_t memory_blocks = WILIS_KDF_INTERACTIVE_BLOCKS,
+                               uint32_t passes = WILIS_KDF_INTERACTIVE_PASSES,
+                               uint32_t lanes = 4) {
     Key out{};
     detail::check_rc(
         wilis_kdf_parallel_derive(detail::ptr_or_null(pass), pass.size(), salt.data(), memory_blocks, passes,
@@ -234,7 +257,8 @@ inline SecretArray<WILIS_KEM_SS_BYTES> kem_decapsulate(const SecretArray<WILIS_K
     return ss;
 }
 
-inline std::pair<SignPk, SecretArray<WILIS_SIGN_SK_BYTES>> sign_keygen(uint8_t height = 6) {
+inline std::pair<SignPk, SecretArray<WILIS_SIGN_SK_BYTES>> sign_keygen(
+    uint8_t height = WILIS_SIGN_DEFAULT_HEIGHT) {
     SignPk pk{};
     SecretArray<WILIS_SIGN_SK_BYTES> sk;
     detail::check_rc(wilis_sign_keygen(height, pk.data(), sk.data()), "wilis_sign_keygen");
@@ -308,6 +332,9 @@ inline Bytes unsigncrypt(const SlhPk &sender_pk, const SecretArray<WILIS_KEM_SK_
 
 inline std::pair<std::string, uint64_t> totp_at(const Bytes &secret, uint64_t unix_secs,
                                                 uint64_t period = 30, uint32_t digits = 6) {
+    if (digits < 6U || digits > 8U) {
+        throw Error("wilis_totp_at: digits must be in 6..=8");
+    }
     std::array<uint8_t, 16> buf{};
     uint64_t rem = 0;
     detail::check_rc(

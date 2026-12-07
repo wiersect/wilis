@@ -1,4 +1,4 @@
-// Wilis v0.7.0 — Zero-Dependency C# / .NET P/Invoke Bindings (All 33 C-ABI exports)
+// Wilis v0.7.1 — Zero-Dependency C# / .NET P/Invoke Bindings (All 35 C-ABI exports)
 //
 // Build libwilis first:
 //   cargo build --release
@@ -80,8 +80,8 @@ public static class Wilis
 
     public const int SlhPkBytes = 100;
     public const int SlhSkBytes = 164;
-    public const int SlhSigBytes = 8165;
-    public const int SigncryptOverhead = 9894;
+    public const int SlhSigBytes = 40997;
+    public const int SigncryptOverhead = 42726;
 
     public const int Ok = 0;
     public const int ErrInvalidArg = -1;
@@ -142,6 +142,20 @@ public static class Wilis
         [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
         internal static extern int wilis_siv_open(
             byte[] key32,
+            byte[]? aad, nuint aadLen,
+            byte[]? ct, nuint ctLen,
+            byte[] sivTag64, [Out] byte[]? ptOut);
+
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int wilis_siv_seal_nonce(
+            byte[] key32, byte[] nonce24,
+            byte[]? aad, nuint aadLen,
+            byte[]? pt, nuint ptLen,
+            [Out] byte[]? ctOut, [Out] byte[] sivTag64Out);
+
+        [DllImport(LibName, CallingConvention = CallingConvention.Cdecl)]
+        internal static extern int wilis_siv_open_nonce(
+            byte[] key32, byte[] nonce24,
             byte[]? aad, nuint aadLen,
             byte[]? ct, nuint ctLen,
             byte[] sivTag64, [Out] byte[]? ptOut);
@@ -284,6 +298,8 @@ public static class Wilis
 
     public static bool CtEq(byte[] a, byte[] b)
     {
+        ArgumentNullException.ThrowIfNull(a);
+        ArgumentNullException.ThrowIfNull(b);
         if (a.Length != b.Length) return false;
         int rc = Native.wilis_ct_eq(a, b, (nuint)a.Length);
         if (rc < 0) Check("ct_eq", rc);
@@ -308,6 +324,7 @@ public static class Wilis
 
     public static byte[] Hash256(byte[] data)
     {
+        ArgumentNullException.ThrowIfNull(data);
         byte[] outBuf = new byte[HashBytes];
         Check("hash_256", Native.wilis_hash_256(data, (nuint)data.Length, outBuf));
         return outBuf;
@@ -315,6 +332,7 @@ public static class Wilis
 
     public static byte[] TreeHash256(byte[] data)
     {
+        ArgumentNullException.ThrowIfNull(data);
         byte[] outBuf = new byte[HashBytes];
         Check("tree_hash_256", Native.wilis_tree_hash_256(data, (nuint)data.Length, outBuf));
         return outBuf;
@@ -323,6 +341,7 @@ public static class Wilis
     public static byte[] Mac256(byte[] key, byte[] msg)
     {
         CheckLen(nameof(key), key, KeyBytes);
+        ArgumentNullException.ThrowIfNull(msg);
         byte[] tag = new byte[TagBytes];
         Check("mac_256", Native.wilis_mac_256(key, msg, (nuint)msg.Length, tag));
         return tag;
@@ -331,6 +350,7 @@ public static class Wilis
     public static byte[] SubkeyDerive(byte[] masterKey, byte[] context)
     {
         CheckLen(nameof(masterKey), masterKey, KeyBytes);
+        ArgumentNullException.ThrowIfNull(context);
         byte[] sub = new byte[KeyBytes];
         Check("subkey_derive", Native.wilis_subkey_derive(masterKey, context, (nuint)context.Length, sub));
         return sub;
@@ -338,18 +358,22 @@ public static class Wilis
 
     public static byte[] XofDerive(byte[] label, byte[] seed, int outLen)
     {
+        ArgumentNullException.ThrowIfNull(label);
+        ArgumentNullException.ThrowIfNull(seed);
         if (outLen < 0) throw new ArgumentOutOfRangeException(nameof(outLen));
         byte[] outBuf = new byte[outLen];
         Check("xof_derive", Native.wilis_xof_derive(label, (nuint)label.Length, seed, (nuint)seed.Length, outBuf, (nuint)outLen));
         return outBuf;
     }
 
-    // --- 10..13: AEAD & SIV ---
+    // --- 10..15: AEAD & SIV ---
 
     public static (byte[] Ciphertext, byte[] Tag) AeadSeal(byte[] key, byte[] nonce, byte[] aad, byte[] plaintext)
     {
         CheckLen(nameof(key), key, KeyBytes);
         CheckLen(nameof(nonce), nonce, NonceBytes);
+        ArgumentNullException.ThrowIfNull(aad);
+        ArgumentNullException.ThrowIfNull(plaintext);
         byte[] ct = new byte[plaintext.Length];
         byte[] tag = new byte[TagBytes];
         Check("aead_seal", Native.wilis_aead_seal(key, nonce, aad, (nuint)aad.Length, plaintext, (nuint)plaintext.Length, ct, tag));
@@ -361,6 +385,8 @@ public static class Wilis
         CheckLen(nameof(key), key, KeyBytes);
         CheckLen(nameof(nonce), nonce, NonceBytes);
         CheckLen(nameof(tag), tag, TagBytes);
+        ArgumentNullException.ThrowIfNull(aad);
+        ArgumentNullException.ThrowIfNull(ciphertext);
         byte[] pt = new byte[ciphertext.Length];
         Check("aead_open", Native.wilis_aead_open(key, nonce, aad, (nuint)aad.Length, ciphertext, (nuint)ciphertext.Length, tag, pt));
         return pt;
@@ -369,6 +395,8 @@ public static class Wilis
     public static (byte[] Ciphertext, byte[] SivTag) SivSeal(byte[] key, byte[] aad, byte[] plaintext)
     {
         CheckLen(nameof(key), key, KeyBytes);
+        ArgumentNullException.ThrowIfNull(aad);
+        ArgumentNullException.ThrowIfNull(plaintext);
         byte[] ct = new byte[plaintext.Length];
         byte[] tag = new byte[SivTagBytes];
         Check("siv_seal", Native.wilis_siv_seal(key, aad, (nuint)aad.Length, plaintext, (nuint)plaintext.Length, ct, tag));
@@ -379,23 +407,51 @@ public static class Wilis
     {
         CheckLen(nameof(key), key, KeyBytes);
         CheckLen(nameof(sivTag), sivTag, SivTagBytes);
+        ArgumentNullException.ThrowIfNull(aad);
+        ArgumentNullException.ThrowIfNull(ciphertext);
         byte[] pt = new byte[ciphertext.Length];
         Check("siv_open", Native.wilis_siv_open(key, aad, (nuint)aad.Length, ciphertext, (nuint)ciphertext.Length, sivTag, pt));
         return pt;
     }
 
-    // --- 14..15: Memory-Hard KDF ---
-
-    public static byte[] KdfDerive(byte[] password, byte[] salt, uint memoryBlocks = 16384, uint passes = 3)
+    public static (byte[] Ciphertext, byte[] SivTag) SivSealNonce(byte[] key, byte[] nonce, byte[] aad, byte[] plaintext)
     {
+        CheckLen(nameof(key), key, KeyBytes);
+        CheckLen(nameof(nonce), nonce, NonceBytes);
+        ArgumentNullException.ThrowIfNull(aad);
+        ArgumentNullException.ThrowIfNull(plaintext);
+        byte[] ct = new byte[plaintext.Length];
+        byte[] tag = new byte[SivTagBytes];
+        Check("siv_seal_nonce", Native.wilis_siv_seal_nonce(key, nonce, aad, (nuint)aad.Length, plaintext, (nuint)plaintext.Length, ct, tag));
+        return (ct, tag);
+    }
+
+    public static byte[] SivOpenNonce(byte[] key, byte[] nonce, byte[] aad, byte[] ciphertext, byte[] sivTag)
+    {
+        CheckLen(nameof(key), key, KeyBytes);
+        CheckLen(nameof(nonce), nonce, NonceBytes);
+        CheckLen(nameof(sivTag), sivTag, SivTagBytes);
+        ArgumentNullException.ThrowIfNull(aad);
+        ArgumentNullException.ThrowIfNull(ciphertext);
+        byte[] pt = new byte[ciphertext.Length];
+        Check("siv_open_nonce", Native.wilis_siv_open_nonce(key, nonce, aad, (nuint)aad.Length, ciphertext, (nuint)ciphertext.Length, sivTag, pt));
+        return pt;
+    }
+
+    // --- 16..17: Memory-Hard KDF ---
+
+    public static byte[] KdfDerive(byte[] password, byte[] salt, uint memoryBlocks = 349520, uint passes = 3)
+    {
+        ArgumentNullException.ThrowIfNull(password);
         CheckLen(nameof(salt), salt, SaltBytes);
         byte[] key = new byte[KeyBytes];
         Check("kdf_derive", Native.wilis_kdf_derive(password, (nuint)password.Length, salt, memoryBlocks, passes, key));
         return key;
     }
 
-    public static byte[] KdfParallelDerive(byte[] password, byte[] salt, uint memoryBlocks = 16384, uint passes = 3, uint lanes = 4)
+    public static byte[] KdfParallelDerive(byte[] password, byte[] salt, uint memoryBlocks = 349520, uint passes = 3, uint lanes = 4)
     {
+        ArgumentNullException.ThrowIfNull(password);
         CheckLen(nameof(salt), salt, SaltBytes);
         byte[] key = new byte[KeyBytes];
         Check("kdf_parallel_derive", Native.wilis_kdf_parallel_derive(password, (nuint)password.Length, salt, memoryBlocks, passes, lanes, key));
@@ -432,7 +488,7 @@ public static class Wilis
 
     // --- 19..24: Signatures (Stateful WOTS+ Merkle & Stateless SLH) ---
 
-    public static (byte[] PublicKey, byte[] SecretKey) SignKeygen(byte height = 4)
+    public static (byte[] PublicKey, byte[] SecretKey) SignKeygen(byte height = 6)
     {
         byte[] pk = new byte[SignPkBytes];
         byte[] sk = new byte[SignSkBytes];
@@ -443,6 +499,7 @@ public static class Wilis
     public static (byte[] Signature, byte[] UpdatedSecretKey) SignMessage(byte[] sk, byte[] msg)
     {
         CheckLen(nameof(sk), sk, SignSkBytes);
+        ArgumentNullException.ThrowIfNull(msg);
         byte[] nextSk = (byte[])sk.Clone();
         byte[] sig = new byte[SignMaxSigBytes];
         Check("sign_message", Native.wilis_sign_message(nextSk, msg, (nuint)msg.Length, sig, (nuint)sig.Length, out nuint sigLen));
@@ -454,6 +511,8 @@ public static class Wilis
     public static bool VerifyMessage(byte[] pk, byte[] msg, byte[] sig)
     {
         CheckLen(nameof(pk), pk, SignPkBytes);
+        ArgumentNullException.ThrowIfNull(msg);
+        ArgumentNullException.ThrowIfNull(sig);
         int rc = Native.wilis_verify_message(pk, msg, (nuint)msg.Length, sig, (nuint)sig.Length);
         if (rc == Ok) return true;
         if (rc == ErrAuthFailed) return false;
@@ -472,6 +531,7 @@ public static class Wilis
     public static byte[] SlhSign(byte[] sk, byte[] msg)
     {
         CheckLen(nameof(sk), sk, SlhSkBytes);
+        ArgumentNullException.ThrowIfNull(msg);
         byte[] sig = new byte[SlhSigBytes];
         Check("slh_sign", Native.wilis_slh_sign(sk, msg, (nuint)msg.Length, sig));
         return sig;
@@ -480,6 +540,7 @@ public static class Wilis
     public static bool SlhVerify(byte[] pk, byte[] msg, byte[] sig)
     {
         CheckLen(nameof(pk), pk, SlhPkBytes);
+        ArgumentNullException.ThrowIfNull(msg);
         CheckLen(nameof(sig), sig, SlhSigBytes);
         int rc = Native.wilis_slh_verify(pk, msg, (nuint)msg.Length, sig);
         if (rc == Ok) return true;
@@ -494,6 +555,8 @@ public static class Wilis
     {
         CheckLen(nameof(senderSlhSk), senderSlhSk, SlhSkBytes);
         CheckLen(nameof(recipientKemPk), recipientKemPk, KemPkBytes);
+        ArgumentNullException.ThrowIfNull(aad);
+        ArgumentNullException.ThrowIfNull(plaintext);
         return CallVarOut("signcrypt", (byte[]? outBuf, nuint cap, out nuint len) =>
             Native.wilis_signcrypt(senderSlhSk, recipientKemPk, aad, (nuint)aad.Length, plaintext, (nuint)plaintext.Length, outBuf, cap, out len));
     }
@@ -502,14 +565,19 @@ public static class Wilis
     {
         CheckLen(nameof(senderSlhPk), senderSlhPk, SlhPkBytes);
         CheckLen(nameof(recipientKemSk), recipientKemSk, KemSkBytes);
+        ArgumentNullException.ThrowIfNull(aad);
+        ArgumentNullException.ThrowIfNull(packet);
         return CallVarOut("unsigncrypt", (byte[]? outBuf, nuint cap, out nuint len) =>
             Native.wilis_unsigncrypt(senderSlhPk, recipientKemSk, aad, (nuint)aad.Length, packet, (nuint)packet.Length, outBuf, cap, out len));
     }
 
-    // --- 27..33: TOTP, FPE, Mnemonic, WilisLZ ---
+    // --- 27..35: TOTP, FPE, Mnemonic, WilisLZ ---
 
     public static TotpResult TotpAt(byte[] secret, ulong unixSecs, ulong period = 30, uint digits = 6)
     {
+        ArgumentNullException.ThrowIfNull(secret);
+        if (digits < 6 || digits > 8)
+            throw new ArgumentOutOfRangeException(nameof(digits), "digits must be in 6..=8");
         byte[] codeBuf = new byte[digits + 1];
         Check("totp_at", Native.wilis_totp_at(secret, (nuint)secret.Length, unixSecs, period, digits, codeBuf, (nuint)codeBuf.Length, out ulong rem));
         return new TotpResult(Encoding.ASCII.GetString(codeBuf, 0, (int)digits), rem);
@@ -518,6 +586,9 @@ public static class Wilis
     public static string FpeEncrypt(byte[] key, byte[] tweak, string alphabet, string plaintext)
     {
         CheckLen(nameof(key), key, KeyBytes);
+        ArgumentNullException.ThrowIfNull(tweak);
+        ArgumentNullException.ThrowIfNull(alphabet);
+        ArgumentNullException.ThrowIfNull(plaintext);
         byte[] alpha = Encoding.UTF8.GetBytes(alphabet);
         byte[] pt = Encoding.UTF8.GetBytes(plaintext);
         byte[] ct = CallVarOut("fpe_encrypt", (byte[]? outBuf, nuint cap, out nuint len) =>
@@ -528,6 +599,9 @@ public static class Wilis
     public static string FpeDecrypt(byte[] key, byte[] tweak, string alphabet, string ciphertext)
     {
         CheckLen(nameof(key), key, KeyBytes);
+        ArgumentNullException.ThrowIfNull(tweak);
+        ArgumentNullException.ThrowIfNull(alphabet);
+        ArgumentNullException.ThrowIfNull(ciphertext);
         byte[] alpha = Encoding.UTF8.GetBytes(alphabet);
         byte[] ct = Encoding.UTF8.GetBytes(ciphertext);
         byte[] pt = CallVarOut("fpe_decrypt", (byte[]? outBuf, nuint cap, out nuint len) =>
@@ -537,6 +611,7 @@ public static class Wilis
 
     public static string MnemonicEncode(byte[] secret)
     {
+        ArgumentNullException.ThrowIfNull(secret);
         byte[] utf8 = CallVarOut("mnemonic_encode", (byte[]? outBuf, nuint cap, out nuint len) =>
             Native.wilis_mnemonic_encode(secret, (nuint)secret.Length, outBuf, cap, out len));
         return Encoding.UTF8.GetString(utf8);
@@ -544,16 +619,23 @@ public static class Wilis
 
     public static byte[] MnemonicDecode(string phrase)
     {
+        ArgumentNullException.ThrowIfNull(phrase);
         byte[] utf8 = Encoding.UTF8.GetBytes(phrase);
         return CallVarOut("mnemonic_decode", (byte[]? outBuf, nuint cap, out nuint len) =>
             Native.wilis_mnemonic_decode(utf8, (nuint)utf8.Length, outBuf, cap, out len));
     }
 
-    public static byte[] LzCompress(byte[] data) =>
-        CallVarOut("lz_compress", (byte[]? outBuf, nuint cap, out nuint len) =>
+    public static byte[] LzCompress(byte[] data)
+    {
+        ArgumentNullException.ThrowIfNull(data);
+        return CallVarOut("lz_compress", (byte[]? outBuf, nuint cap, out nuint len) =>
             Native.wilis_lz_compress(data, (nuint)data.Length, outBuf, cap, out len));
+    }
 
-    public static byte[] LzDecompress(byte[] compressed, ulong maxOut = 64UL * 1024UL * 1024UL) =>
-        CallVarOut("lz_decompress", (byte[]? outBuf, nuint cap, out nuint len) =>
+    public static byte[] LzDecompress(byte[] compressed, ulong maxOut = 64UL * 1024UL * 1024UL)
+    {
+        ArgumentNullException.ThrowIfNull(compressed);
+        return CallVarOut("lz_decompress", (byte[]? outBuf, nuint cap, out nuint len) =>
             Native.wilis_lz_decompress(compressed, (nuint)compressed.Length, (nuint)maxOut, outBuf, cap, out len));
+    }
 }

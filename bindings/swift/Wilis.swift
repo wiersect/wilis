@@ -1,4 +1,4 @@
-// Wilis v0.7.0 — Zero-Dependency Swift Native C-Interop Bindings (All 33 C-ABI exports)
+// Wilis v0.7.1 — Zero-Dependency Swift Native C-Interop Bindings (All 35 C-ABI exports)
 //
 // Compile with swiftc after `cargo build --release`:
 //   swiftc -I bindings/swift -L target/release -lwilis -Xlinker -rpath -Xlinker target/release \
@@ -89,6 +89,8 @@ public enum Wilis {
     }
 
     public static func randomBytes(_ count: Int) throws -> Data {
+        guard count >= 0 else { throw WilisError.invalidArg("count must be non-negative") }
+        if count == 0 { return Data() }
         var out = Data(count: count)
         let rc: Int32 = out.withUnsafeMutableBytes { p in
             wilis_random_bytes(p.bindMemory(to: UInt8.self).baseAddress, count)
@@ -148,6 +150,8 @@ public enum Wilis {
     }
 
     public static func xofDerive(label: Data, seed: Data, outLen: Int) throws -> Data {
+        guard outLen >= 0 else { throw WilisError.invalidArg("outLen must be non-negative") }
+        if outLen == 0 { return Data() }
         var out = Data(count: outLen)
         let rc: Int32 = label.withUnsafeBytes { lp in
             seed.withUnsafeBytes { sp in
@@ -268,7 +272,65 @@ public enum Wilis {
         return pt
     }
 
-    public static func kdfDerive(password: Data, salt: Data, memoryBlocks: UInt32 = 16384, passes: UInt32 = 3) throws -> Data {
+    public static func sivSealNonce(key: Data, nonce: Data, aad: Data, plaintext: Data) throws -> (ciphertext: Data, sivTag: Data) {
+        try checkLen("key", key, keyBytes)
+        try checkLen("nonce", nonce, nonceBytes)
+        var ct = Data(count: plaintext.count)
+        var tag = Data(count: sivTagBytes)
+        let rc: Int32 = key.withUnsafeBytes { kp in
+            nonce.withUnsafeBytes { np in
+                aad.withUnsafeBytes { ap in
+                    plaintext.withUnsafeBytes { pp in
+                        ct.withUnsafeMutableBytes { cp in
+                            tag.withUnsafeMutableBytes { tp in
+                                wilis_siv_seal_nonce(
+                                    kp.bindMemory(to: UInt8.self).baseAddress,
+                                    np.bindMemory(to: UInt8.self).baseAddress,
+                                    ap.bindMemory(to: UInt8.self).baseAddress, aad.count,
+                                    pp.bindMemory(to: UInt8.self).baseAddress, plaintext.count,
+                                    cp.bindMemory(to: UInt8.self).baseAddress,
+                                    tp.bindMemory(to: UInt8.self).baseAddress
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        try check("siv_seal_nonce", rc)
+        return (ct, tag)
+    }
+
+    public static func sivOpenNonce(key: Data, nonce: Data, aad: Data, ciphertext: Data, sivTag: Data) throws -> Data {
+        try checkLen("key", key, keyBytes)
+        try checkLen("nonce", nonce, nonceBytes)
+        try checkLen("sivTag", sivTag, sivTagBytes)
+        var pt = Data(count: ciphertext.count)
+        let rc: Int32 = key.withUnsafeBytes { kp in
+            nonce.withUnsafeBytes { np in
+                aad.withUnsafeBytes { ap in
+                    ciphertext.withUnsafeBytes { cp in
+                        sivTag.withUnsafeBytes { tp in
+                            pt.withUnsafeMutableBytes { pp in
+                                wilis_siv_open_nonce(
+                                    kp.bindMemory(to: UInt8.self).baseAddress,
+                                    np.bindMemory(to: UInt8.self).baseAddress,
+                                    ap.bindMemory(to: UInt8.self).baseAddress, aad.count,
+                                    cp.bindMemory(to: UInt8.self).baseAddress, ciphertext.count,
+                                    tp.bindMemory(to: UInt8.self).baseAddress,
+                                    pp.bindMemory(to: UInt8.self).baseAddress
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        try check("siv_open_nonce", rc)
+        return pt
+    }
+
+    public static func kdfDerive(password: Data, salt: Data, memoryBlocks: UInt32 = 349_520, passes: UInt32 = 3) throws -> Data {
         try checkLen("salt", salt, saltBytes)
         var key = Data(count: keyBytes)
         let rc: Int32 = password.withUnsafeBytes { pp in
@@ -282,7 +344,7 @@ public enum Wilis {
         return key
     }
 
-    public static func kdfParallelDerive(password: Data, salt: Data, memoryBlocks: UInt32 = 16384, passes: UInt32 = 3, lanes: UInt32 = 4) throws -> Data {
+    public static func kdfParallelDerive(password: Data, salt: Data, memoryBlocks: UInt32 = 349_520, passes: UInt32 = 3, lanes: UInt32 = 4) throws -> Data {
         try checkLen("salt", salt, saltBytes)
         var key = Data(count: keyBytes)
         let rc: Int32 = password.withUnsafeBytes { pp in
@@ -338,7 +400,7 @@ public enum Wilis {
         return ss
     }
 
-    public static func signKeygen(height: UInt8 = 4) throws -> (pk: Data, sk: Data) {
+    public static func signKeygen(height: UInt8 = 6) throws -> (pk: Data, sk: Data) {
         var pk = Data(count: signPkBytes)
         var sk = Data(count: signSkBytes)
         let rc: Int32 = pk.withUnsafeMutableBytes { pkp in
@@ -456,6 +518,7 @@ public enum Wilis {
     }
 
     public static func totpAt(secret: Data, unixSecs: UInt64, period: UInt64 = 30, digits: UInt32 = 6) throws -> (code: String, remaining: UInt64) {
+        guard (6...8).contains(digits) else { throw WilisError.invalidArg("digits must be in 6...8") }
         var buf = [UInt8](repeating: 0, count: Int(digits) + 1)
         var rem: UInt64 = 0
         let rc: Int32 = secret.withUnsafeBytes { sp in
@@ -526,7 +589,8 @@ public enum Wilis {
     }
 
     public static func lzDecompress(_ compressed: Data, maxOut: Int = 64 * 1024 * 1024) throws -> Data {
-        try compressed.withUnsafeBytes { cp in
+        guard maxOut >= 0 else { throw WilisError.invalidArg("maxOut must be non-negative") }
+        return try compressed.withUnsafeBytes { cp in
             try callVarOut("lz_decompress") { o, cap, len in
                 wilis_lz_decompress(cp.bindMemory(to: UInt8.self).baseAddress, compressed.count, maxOut, o, cap, len)
             }

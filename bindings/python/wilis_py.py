@@ -1,5 +1,5 @@
 """
-Zero-dependency Python 3 binding for the Wilis v0.7.0 Cryptography Suite (`libwilis` — all 33 C-ABI functions).
+Zero-dependency Python 3 binding for the Wilis v0.7.1 Cryptography Suite (`libwilis` — all 35 C-ABI functions).
 
 Build the shared library first with:
     cargo build --release
@@ -23,8 +23,8 @@ SIGN_MAX_SIG_BYTES = 2506
 SIV_TAG_BYTES = 64
 SLH_PK_BYTES = 100
 SLH_SK_BYTES = 164
-SLH_SIG_BYTES = 8165
-SIGNCRYPT_OVERHEAD = 9894
+SLH_SIG_BYTES = 40997
+SIGNCRYPT_OVERHEAD = 42726
 _ERR_BUF_TOO_SMALL = -4
 _U32_MAX = 0xFFFF_FFFF
 
@@ -134,6 +134,12 @@ class Wilis:
 
         self._lib.wilis_siv_open.argtypes = [c_vp, c_vp, c_sz, c_vp, c_sz, c_vp, c_u8_p]
         self._lib.wilis_siv_open.restype = ctypes.c_int32
+
+        self._lib.wilis_siv_seal_nonce.argtypes = [c_vp, c_vp, c_vp, c_sz, c_vp, c_sz, c_u8_p, c_u8_p]
+        self._lib.wilis_siv_seal_nonce.restype = ctypes.c_int32
+
+        self._lib.wilis_siv_open_nonce.argtypes = [c_vp, c_vp, c_vp, c_sz, c_vp, c_sz, c_vp, c_u8_p]
+        self._lib.wilis_siv_open_nonce.restype = ctypes.c_int32
 
         self._lib.wilis_slh_keygen.argtypes = [c_u8_p, c_u8_p]
         self._lib.wilis_slh_keygen.restype = ctypes.c_int32
@@ -538,6 +544,74 @@ class Wilis:
             _wipe_buf(k_buf)
             _wipe_buf(pt_buf)
 
+    def siv_seal_nonce(self, key: bytes, nonce: bytes, aad: bytes, plaintext: bytes) -> Tuple[bytes, bytes]:
+        if len(key) != 32:
+            raise ValueError("key must be exactly 32 bytes")
+        if len(nonce) != 24:
+            raise ValueError("nonce must be exactly 24 bytes")
+        k_buf = (ctypes.c_uint8 * 32).from_buffer_copy(key)
+        n_buf = (ctypes.c_uint8 * 24).from_buffer_copy(nonce)
+        a_buf = (ctypes.c_uint8 * len(aad)).from_buffer_copy(aad) if aad else None
+        p_buf = (ctypes.c_uint8 * len(plaintext)).from_buffer_copy(plaintext) if plaintext else None
+        a_ptr = ctypes.cast(a_buf, ctypes.c_void_p) if a_buf is not None else ctypes.c_void_p(0)
+        p_ptr = ctypes.cast(p_buf, ctypes.c_void_p) if p_buf is not None else ctypes.c_void_p(0)
+        ct_buf = (ctypes.c_uint8 * len(plaintext))()
+        tag_buf = (ctypes.c_uint8 * SIV_TAG_BYTES)()
+        try:
+            rc = self._lib.wilis_siv_seal_nonce(
+                ctypes.cast(k_buf, ctypes.c_void_p),
+                ctypes.cast(n_buf, ctypes.c_void_p),
+                a_ptr,
+                len(aad),
+                p_ptr,
+                len(plaintext),
+                ct_buf,
+                tag_buf,
+            )
+            if rc != 0:
+                raise WilisError(f"wilis_siv_seal_nonce failed (rc={rc})")
+            return bytes(ct_buf), bytes(tag_buf)
+        finally:
+            _wipe_buf(k_buf)
+            _wipe_buf(p_buf)
+
+    def siv_open_nonce(
+        self, key: bytes, nonce: bytes, aad: bytes, ciphertext: bytes, siv_tag: bytes
+    ) -> bytes:
+        if len(key) != 32:
+            raise ValueError("key must be exactly 32 bytes")
+        if len(nonce) != 24:
+            raise ValueError("nonce must be exactly 24 bytes")
+        if len(siv_tag) != SIV_TAG_BYTES:
+            raise ValueError(f"siv_tag must be exactly {SIV_TAG_BYTES} bytes")
+        k_buf = (ctypes.c_uint8 * 32).from_buffer_copy(key)
+        n_buf = (ctypes.c_uint8 * 24).from_buffer_copy(nonce)
+        t_buf = (ctypes.c_uint8 * SIV_TAG_BYTES).from_buffer_copy(siv_tag)
+        a_buf = (ctypes.c_uint8 * len(aad)).from_buffer_copy(aad) if aad else None
+        c_buf = (ctypes.c_uint8 * len(ciphertext)).from_buffer_copy(ciphertext) if ciphertext else None
+        a_ptr = ctypes.cast(a_buf, ctypes.c_void_p) if a_buf is not None else ctypes.c_void_p(0)
+        c_ptr = ctypes.cast(c_buf, ctypes.c_void_p) if c_buf is not None else ctypes.c_void_p(0)
+        pt_buf = (ctypes.c_uint8 * len(ciphertext))()
+        try:
+            rc = self._lib.wilis_siv_open_nonce(
+                ctypes.cast(k_buf, ctypes.c_void_p),
+                ctypes.cast(n_buf, ctypes.c_void_p),
+                a_ptr,
+                len(aad),
+                c_ptr,
+                len(ciphertext),
+                ctypes.cast(t_buf, ctypes.c_void_p),
+                pt_buf,
+            )
+            if rc == -2:
+                raise WilisAuthError("SIV authentication failed")
+            if rc != 0:
+                raise WilisError(f"wilis_siv_open_nonce failed (rc={rc})")
+            return bytes(pt_buf)
+        finally:
+            _wipe_buf(k_buf)
+            _wipe_buf(pt_buf)
+
     def slh_keygen(self) -> Tuple[bytes, bytes]:
         pk_buf = (ctypes.c_uint8 * SLH_PK_BYTES)()
         sk_buf = (ctypes.c_uint8 * SLH_SK_BYTES)()
@@ -685,6 +759,12 @@ class Wilis:
             _wipe_buf(out)
 
     def totp_at(self, secret: bytes, unix_secs: int, period: int = 30, digits: int = 6) -> Tuple[str, int]:
+        if isinstance(digits, bool) or not isinstance(digits, int) or not (6 <= digits <= 8):
+            raise ValueError("digits must be an integer in 6..=8")
+        if isinstance(unix_secs, bool) or not isinstance(unix_secs, int) or unix_secs < 0:
+            raise ValueError("unix_secs must be a non-negative integer")
+        if isinstance(period, bool) or not isinstance(period, int) or period <= 0:
+            raise ValueError("period must be a positive integer")
         s_buf = (ctypes.c_uint8 * len(secret)).from_buffer_copy(secret) if secret else None
         s_ptr = ctypes.cast(s_buf, ctypes.c_void_p) if s_buf is not None else ctypes.c_void_p(0)
         code_buf = (ctypes.c_uint8 * 16)()
@@ -790,10 +870,14 @@ class Wilis:
         return bytes(out[: needed.value])
 
     def lz_decompress(self, data: bytes, max_out: int = 16 * 1024 * 1024) -> bytes:
+        if isinstance(max_out, bool) or not isinstance(max_out, int) or max_out < 0:
+            raise ValueError("max_out must be a non-negative integer")
         d_buf = (ctypes.c_uint8 * len(data)).from_buffer_copy(data) if data else None
         d_ptr = ctypes.cast(d_buf, ctypes.c_void_p) if d_buf is not None else ctypes.c_void_p(0)
         needed = ctypes.c_size_t(0)
         rc = self._lib.wilis_lz_decompress(d_ptr, len(data), max_out, None, 0, ctypes.byref(needed))
+        if rc == 0 and needed.value == 0:
+            return b""
         if rc not in (0, _ERR_BUF_TOO_SMALL):
             raise WilisError(f"wilis_lz_decompress failed (rc={rc})")
         out = (ctypes.c_uint8 * max(needed.value, 1))()
@@ -805,11 +889,11 @@ class Wilis:
 
 if __name__ == "__main__":
     w = Wilis()
-    assert w.version() == "0.7.0", f"unexpected version: {w.version()!r}"
-    # 1. AEAD + SIV + TreeHash + MAC + Subkey + XOF + KDF + Parallel KDF + ct_eq
+    assert w.version() == "0.7.1", f"unexpected version: {w.version()!r}"
+    # 1. AEAD + SIV + SIV-Nonce + TreeHash + MAC + Subkey + XOF + KDF + Parallel KDF + ct_eq
     key = w.random_bytes(32)
     nonce = w.random_bytes(24)
-    msg = b"\x00Hello from Wilis v0.7.0 Python 33-func C-FFI!\x00"
+    msg = b"\x00Hello from Wilis v0.7.1 Python 35-func C-FFI!\x00"
     assert w.ct_eq(key, key) and not w.ct_eq(key, bytes([key[0] ^ 1]) + key[1:])
     ct, tag = w.aead_seal(key, nonce, b"py-aad", msg)
     assert w.aead_open(key, nonce, b"py-aad", ct, tag) == msg
@@ -819,6 +903,9 @@ if __name__ == "__main__":
     siv_ct, siv_tag = w.siv_seal(key, b"siv-aad", msg)
     assert len(siv_tag) == SIV_TAG_BYTES
     assert w.siv_open(key, b"siv-aad", siv_ct, siv_tag) == msg
+    siv_nct, siv_ntag = w.siv_seal_nonce(key, nonce, b"siv-aad", msg)
+    assert siv_ntag != siv_tag
+    assert w.siv_open_nonce(key, nonce, b"siv-aad", siv_nct, siv_ntag) == msg
     th1 = w.tree_hash_256(msg * 500)
     assert len(th1) == 32 and th1 == w.tree_hash_256(msg * 500)
 
@@ -866,4 +953,4 @@ if __name__ == "__main__":
     comp = w.lz_compress(blob)
     assert len(comp) < len(blob) and w.lz_decompress(comp, len(blob)) == blob
 
-    print("Python C-FFI v0.7.0 (ALL 33/33 functions): PASS")
+    print("Python C-FFI v0.7.1 (ALL 35/35 functions): PASS")

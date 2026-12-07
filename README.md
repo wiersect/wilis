@@ -11,7 +11,7 @@
 [![Platforms](https://img.shields.io/badge/Platforms-Linux%20%7C%20macOS%20%7C%20Windows-blue.svg)](.github/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-*One original 384-bit permutation. Zero external crypto libraries. NTT-accelerated Module-LWE KEM (`WPKE` v2), stateless (`WilisSLH`) & streaming stateful (`WilisSign`) PQ signatures, PQ Signcryption, PQ-PCS Ratchet & TCP P2P transport (`WilisNet`), AEAD & Nonce-Misuse-Resistant SIV, AVX2/NEON SIMD, parallel Merkle TreeHash & multi-lane KDF, TOTP/FPE/VSS/ZKP/TimeLock/PAKE, seekable & streaming v2 containers, plausible-deniability hidden volumes, BMP/WAV steganography, OS `mlock`/`shred`, **16 zero-dependency language bindings (33 C-ABI exports)**, and an 8-part scientific cryptanalysis + timing audit.*
+*One original 384-bit permutation. Zero external crypto libraries. NTT-accelerated Module-LWE KEM (`WPKE` v2), stateless (`WilisSLH`) & streaming stateful (`WilisSign`) PQ signatures, PQ Signcryption, PQ-PCS Ratchet & TCP P2P transport (`WilisNet`), AEAD & Nonce-Misuse-Resistant SIV, AVX2/NEON SIMD, parallel Merkle TreeHash & multi-lane KDF, TOTP/FPE/VSS/ZKP/TimeLock/PAKE, seekable & streaming v2 containers, plausible-deniability hidden volumes, BMP/WAV steganography, OS `mlock`/`shred`, **16 zero-dependency language bindings (35 C-ABI exports)**, and an 8-part scientific cryptanalysis + timing audit.*
 
 [Architecture](#architecture) · [Specification](SPECIFICATION.md) · [Audit Results](#verified-cryptanalysis--benchmarks) · [CLI Quickstart](#cli-quickstart) · [Bindings (16 Languages)](#bindings-16-languages) · [Security](SECURITY.md)
 
@@ -38,7 +38,7 @@
 | **`vault/` & `split/`** | **`WilisVault`, `WilisHidden`, `WilisSplit`** | Atomic vault (`rekey`/`search`/`totp`/`export`/`import`), **Plausible Deniability Hidden Volumes**, Shamir `K`-of-`N` over `GF(2^8)` |
 | **`utils/`** | **Hardening, Privacy & Formats** | OS `RLIMIT_CORE=0` / `PR_SET_DUMPABLE=0` / `mlock` (`LockedBuf`), **`shred`**, **`WilisLZ`**, **`WilisPad`**, **`WilisArmor`**, **256-word Mnemonic**, **`WENC`/`WKRN` Keyring**, **BMP/WAV Stego** |
 | **`audit/`** | **`wilis audit` (8-Part)** | SAC (1–16), BIC, exact DDT/LAT, NIST randomness, related-key, KEM CCA2, PQ protocols, **Welch's t-test (`dudect`) & NTT/SIMD/SIV/SLH** |
-| **`ffi/` & `bindings/`** | **`libwilis` (33 C-ABI, 16 Langs)** | Panic-safe C99 ABI (`include/wilis.h`) + C++17 RAII (`include/wilis.hpp`) + **16 zero-dep language bindings** |
+| **`ffi/` & `bindings/`** | **`libwilis` (35 C-ABI, 16 Langs)** | Panic-safe C99 ABI (`include/wilis.h`) + C++17 RAII (`include/wilis.hpp`) + **16 zero-dep language bindings** |
 
 ---
 
@@ -65,7 +65,7 @@
 git clone https://github.com/wiersect/wilis.git
 cd wilis
 
-# Run all 64 tests (locked KAT vectors, NTT, SIMD, SIV, TreeHash, SLH, TCP P2P, protocols, 33-fn FFI & 39-parser fuzz)
+# Run full test suite (locked KAT vectors, NTT, SIMD, SIV, TreeHash, SLH, TCP P2P, protocols, 35-fn FFI, audit regressions & 39-parser fuzz)
 cargo test
 
 # Build optimized CLI binary + native shared library (libwilis.so / .dylib / .dll)
@@ -112,7 +112,7 @@ cat secret.txt | ./target/release/wilis encrypt-file --key "$KEY" --in - --out -
 
 ## Bindings (16 Languages)
 
-All **16 zero-dependency language bindings** expose full **33-function C-ABI parity** (`libwilis`) using only each language's built-in standard library / native FFI (see **[`bindings/README.md`](bindings/README.md)** for the full matrix & quickstart):
+All **16 zero-dependency language bindings** expose full **35-function C-ABI parity** (`libwilis`) using only each language's built-in standard library / native FFI (see **[`bindings/README.md`](bindings/README.md)** for the full matrix & quickstart):
 
 - **Systems / Native:** **C99** ([`include/wilis.h`](include/wilis.h)) · **C++17 RAII** ([`include/wilis.hpp`](include/wilis.hpp)) · **Zig** ([`bindings/zig/wilis.zig`](bindings/zig/wilis.zig)) · **Swift** ([`bindings/swift/Wilis.swift`](bindings/swift/Wilis.swift))
 - **Backend / JVM / .NET:** **Go (cgo)** ([`bindings/go/wilis.go`](bindings/go/wilis.go)) · **C# / .NET** ([`bindings/csharp/Wilis.cs`](bindings/csharp/Wilis.cs)) · **Java 22+ Panama FFM** ([`bindings/java/Wilis.java`](bindings/java/Wilis.java)) · **Kotlin** ([`bindings/kotlin/Wilis.kt`](bindings/kotlin/Wilis.kt))

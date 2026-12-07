@@ -4,19 +4,19 @@
 //! Used by parallel multi-block primitives (`WilisTreeHash`, `WilisKDF` v3) while
 //! remaining 100% zero-dependency (`core::arch` only) and bit-for-bit identical to [`permute`].
 
-use crate::core::constants::{MAX_ROUNDS, ROUND_CONSTANTS};
+use crate::core::constants::MAX_ROUNDS;
 use crate::core::permute::permute;
 use crate::core::state::State;
 
 /// Reports the active hardware SIMD backend for multi-lane `WilisPerm-384`.
 pub fn active_simd_backend() -> &'static str {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
             return "x86_64 AVX2 (4-way 256-bit SIMD)";
         }
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
     {
         return "aarch64 NEON (2-way 128-bit SIMD)";
     }
@@ -33,7 +33,7 @@ pub fn permute_4x(states: &mut [State; 4], rounds: usize) {
         "rounds must be within 1..={MAX_ROUNDS}"
     );
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 availability verified at runtime via `is_x86_feature_detected!`.
@@ -44,7 +44,7 @@ pub fn permute_4x(states: &mut [State; 4], rounds: usize) {
         }
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
     {
         // SAFETY: NEON is mandatory on all AArch64 targets.
         let [s0, s1, s2, s3] = states;
@@ -61,9 +61,10 @@ pub fn permute_4x(states: &mut [State; 4], rounds: usize) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(miri)))]
 #[target_feature(enable = "avx2")]
 unsafe fn permute_4x_avx2(states: &mut [State; 4], rounds: usize) {
+    use crate::core::constants::ROUND_CONSTANTS;
     use core::arch::x86_64::*;
 
     #[inline(always)]
@@ -169,8 +170,9 @@ unsafe fn permute_4x_avx2(states: &mut [State; 4], rounds: usize) {
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 unsafe fn permute_2x_neon(s0: &mut State, s1: &mut State, rounds: usize) {
+    use crate::core::constants::ROUND_CONSTANTS;
     use core::arch::aarch64::*;
 
     #[inline(always)]

@@ -6,7 +6,7 @@ use std::path::Path;
 use crate::cli::args::{AuthInput, VaultAction};
 use crate::error::{Result, WilisError};
 use crate::kdf::KdfStrength;
-use crate::utils::zeroize::{read_bounded_file, write_secret_file};
+use crate::utils::zeroize::{paths_refer_to_same_file, read_bounded_file, write_secret_file};
 use crate::vault::Vault;
 
 fn extract_pass_auth(auth: &AuthInput) -> Result<(&[u8], Option<&[u8; 32]>, KdfStrength)> {
@@ -149,6 +149,11 @@ pub fn run_vault(
             Ok(())
         }
         VaultAction::Export { out_path } => {
+            if paths_refer_to_same_file(path, Path::new(out_path)) {
+                return Err(WilisError::InvalidParameters(
+                    "vault export output path must not overwrite the vault file".into(),
+                ));
+            }
             let (vault, loaded_params) =
                 Vault::load_encrypted_with_params(path, pass, keyfile_hash)?;
             let export_params = explicit_strength
@@ -163,6 +168,17 @@ pub fn run_vault(
             Ok(())
         }
         VaultAction::Import { in_path, merge } => {
+            if paths_refer_to_same_file(path, Path::new(in_path)) {
+                return Err(WilisError::InvalidParameters(
+                    "vault import target path must not overwrite the backup input file".into(),
+                ));
+            }
+            if !*merge && std::fs::symlink_metadata(path).is_ok() {
+                return Err(WilisError::InvalidFormat(format!(
+                    "vault '{}' already exists (pass --merge to merge into it)",
+                    vault_path
+                )));
+            }
             let raw = read_bounded_file(Path::new(in_path), 64 * 1024 * 1024)?;
             let armored = std::str::from_utf8(&raw)
                 .map_err(|_| WilisError::InvalidEncoding("armored backup must be valid UTF-8".into()))?;

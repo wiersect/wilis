@@ -285,8 +285,14 @@ fn advanced_protocols_totp_fpe_vss_zkp_timelock_pake_all_verify() {
     let k_srv = pake_server_finish(s_st, &c_fin).unwrap();
     assert_eq!(k_cli.as_bytes(), k_srv.as_bytes());
 
-    // Wrong password rejected immediately
-    assert!(pake_server_respond(b"wrong-pass", b"pake-ctx", &c_hello).is_err());
+    // Wrong password exposes zero server-side timing/format oracle (server always responds),
+    // and is rejected strictly at constant-time mutual key confirmation!
+    let (c_st_wrong, c_hello_wrong) =
+        pake_client_start(b"shared-pass", b"pake-ctx", KdfParams::FAST_TEST).unwrap();
+    let (s_st_wrong, s_hello_wrong) =
+        pake_server_respond(b"wrong-pass", b"pake-ctx", &c_hello_wrong).unwrap();
+    assert!(pake_client_finish(c_st_wrong, &s_hello_wrong).is_err());
+    assert!(pake_server_finish(s_st_wrong, &c_fin).is_err());
 }
 
 #[test]

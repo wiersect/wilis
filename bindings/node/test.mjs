@@ -7,7 +7,7 @@ const w = new WilisClient();
 const key = w.randomHex(32);
 assert.equal(key.length, 64);
 
-const msg = Buffer.from("Hello from Wilis v0.7.0 Node.js ESM SDK!");
+const msg = Buffer.from("Hello from Wilis v0.7.1 Node.js ESM SDK!");
 const h1 = w.hash256(msg);
 assert.equal(h1.length, 64);
 assert.equal(h1, w.hash256(msg));
@@ -50,4 +50,8 @@ try {
   fs.rmSync(tmp, { recursive: true, force: true });
 }
 
-console.log("Node.js ESM SDK v0.7.0 (Hash + MAC + AEAD Pipe + KEM + SLH + Mnemonic + Shamir + Inspect): PASS");
+assert.throws(() => w.passgen({ words: 0 }), RangeError);
+assert.throws(() => w.inspect("--help"), TypeError);
+assert.throws(() => w.mac256("not-hex", msg), TypeError);
+
+console.log("Node.js ESM SDK v0.7.1 (Hash + MAC + AEAD Pipe + KEM + SLH + Mnemonic + Shamir + Inspect): PASS");

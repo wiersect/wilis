@@ -19,11 +19,17 @@ use crate::utils::zeroize::zeroize_bytes;
 mod os {
     use core::ffi::{c_int, c_void};
 
+    #[cfg(target_os = "macos")]
+    type RlimT = u64;
+
+    #[cfg(target_os = "linux")]
+    type RlimT = core::ffi::c_ulong;
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[repr(C)]
     struct Rlimit {
-        rlim_cur: u64,
-        rlim_max: u64,
+        rlim_cur: RlimT,
+        rlim_max: RlimT,
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

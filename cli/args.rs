@@ -1,4 +1,4 @@
-//! Command-line argument parser and help text definitions for Wilis v0.6.0.
+//! Command-line argument parser and help text definitions for Wilis v0.7.1.
 
 use std::fmt;
 use std::path::Path;
@@ -333,6 +333,38 @@ impl ZeroizeStr {
     }
 }
 
+impl core::ops::Deref for ZeroizeStr {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl AsRef<str> for ZeroizeStr {
+    fn as_ref(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl PartialEq<&str> for ZeroizeStr {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<str> for ZeroizeStr {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<String> for ZeroizeStr {
+    fn eq(&self, other: &String) -> bool {
+        &self.0 == other
+    }
+}
+
 impl fmt::Debug for ZeroizeStr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("\"[REDACTED]\"")
@@ -356,7 +388,7 @@ pub enum Command {
     EncryptText {
         auth: AuthInput,
         aad: String,
-        plaintext: String,
+        plaintext: ZeroizeStr,
         pad_block: Option<usize>,
         armor: bool,
     },
@@ -443,23 +475,23 @@ pub enum Command {
         sig_path: String,
     },
     SplitKey {
-        secret_hex: String,
+        secret_hex: ZeroizeStr,
         total: u8,
         threshold: u8,
     },
     CombineKey {
-        shares: Vec<String>,
+        shares: Vec<ZeroizeStr>,
     },
     Mac {
         key: SecretKey,
         file_path: Option<String>,
-        text: Option<String>,
+        text: Option<ZeroizeStr>,
     },
     MacVerify {
         key: SecretKey,
         tag_hex: String,
         file_path: Option<String>,
-        text: Option<String>,
+        text: Option<ZeroizeStr>,
     },
     Rand {
         bytes: usize,
@@ -521,6 +553,7 @@ pub enum Command {
         state_path: String,
         auth: AuthInput,
         action: RatchetAction,
+        explicit_strength: Option<KdfStrength>,
     },
     Inspect {
         path: String,
@@ -802,11 +835,13 @@ impl fmt::Debug for Command {
                 state_path,
                 auth,
                 action,
+                explicit_strength,
             } => f
                 .debug_struct("Ratchet")
                 .field("state_path", state_path)
                 .field("auth", auth)
                 .field("action", action)
+                .field("explicit_strength", explicit_strength)
                 .finish(),
             Command::Inspect { path } => f.debug_struct("Inspect").field("path", path).finish(),
             Command::Shred { path, passes } => f
@@ -855,8 +890,8 @@ POST-QUANTUM PUBLIC-KEY ENCRYPTION & SIGNATURES (NTT-Accelerated WilisKEM, Wilis
   slh-verify    --pk <KEY.wlp> --in <FILE> --sig <FILE.wlsg>
 
 POST-QUANTUM NETWORKING & PERSISTENT RATCHET (WilisNet & WRST):
-  send          --addr <HOST:PORT> --in <FILE> (--pass <P> | --sign-sk <F.wsk> --peer-pk <F.wkp>) [--strength S]
-  recv          --listen <HOST:PORT> --out-dir <DIR> (--pass <P> | --kem-sk <F.wks> --peer-vk <F.wpk>)
+  send          --addr <HOST:PORT> --in <FILE> (--pass <P> | --pass-prompt | --sign-sk <F.wsk> --peer-pk <F.wkp>) [--strength S]
+  recv          --listen <HOST:PORT> --out-dir <DIR> (--pass <P> | --pass-prompt | --kem-sk <F.wks> --peer-vk <F.wpk>)
   ratchet       (init|accept|encrypt|decrypt|rekey|apply-rekey) --state <F.wrst> (--pass <P>|--pass-prompt) [...]
 
 VAULT, KEY MANAGEMENT, MNEMONIC, HIDDEN VOLUME & STEGANOGRAPHY:
@@ -865,7 +900,7 @@ VAULT, KEY MANAGEMENT, MNEMONIC, HIDDEN VOLUME & STEGANOGRAPHY:
   key-unlock    --in <KEY.wenc> --out <KEY> (--pass <P> | --pass-prompt) [--keyfile <F>]
   keyring       (add|list|revoke|remove|export) --file <RING.wkrn> [...]
   mnemonic      (encode --key <64-HEX> | decode <34 WORDS>)
-  hidden        (create --out <F> --size <N> --decoy-pass <P> --decoy-in <F> --hidden-pass <P> --hidden-in <F> | open --in <F> --out <F> --pass <P>)
+  hidden        (create --out <F> --size <N> (--decoy-pass <P>|--decoy-pass-prompt) --decoy-in <F> (--hidden-pass <P>|--hidden-pass-prompt) --hidden-in <F> | open --in <F> --out <F> (--pass <P>|--pass-prompt))
   stego         (capacity --cover <BMP|WAV> | embed --cover <F> --in <F> --out <F> --key <HEX> | extract --in <F> --out <F> --key <HEX>)
   split-key     --secret <HEX> --total <N> --threshold <K>
   combine-key   <SHARE_1> <SHARE_2> [...]
@@ -965,6 +1000,17 @@ fn set_once<T>(slot: &mut Option<T>, val: T, flag: &str) -> Result<()> {
     Ok(())
 }
 
+fn reject_flags(cmd: &str, flags: &[(&str, bool)]) -> Result<()> {
+    for &(flag, present) in flags {
+        if present {
+            return Err(WilisError::CliUsage(format!(
+                "{cmd} does not accept option '{flag}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn parse_raw_key(hex_str: &str) -> Result<SecretKey> {
     let mut bytes = decode_hex(hex_str)?;
     if bytes.len() != KEY_BYTES {
@@ -1057,7 +1103,7 @@ fn parse_text_cmd(args: &[String], encrypt: bool) -> Result<Command> {
     let mut pad_block: Option<usize> = None;
     let mut armor = false;
     let mut unpad = false;
-    let mut positional: Option<String> = None;
+    let mut positional: Option<ZeroizeStr> = None;
 
     let mut i = 0;
     let mut end_of_opts = false;
@@ -1149,7 +1195,7 @@ fn parse_text_cmd(args: &[String], encrypt: bool) -> Result<Command> {
                 "unexpected extra positional argument".into(),
             ));
         }
-        positional = Some(arg.to_string());
+        positional = Some(ZeroizeStr(arg.to_string()));
         i += 1;
     }
 
@@ -1182,7 +1228,7 @@ fn parse_text_cmd(args: &[String], encrypt: bool) -> Result<Command> {
         Ok(Command::DecryptText {
             auth,
             aad,
-            ciphertext_b64: payload,
+            ciphertext_b64: payload.into_inner(),
             unpad,
         })
     }
@@ -1532,6 +1578,9 @@ fn parse_vault_cmd(args: &[String]) -> Result<Command> {
                 set_once(&mut in_path, req_val(args, i, "--in")?, "--in")?;
             }
             "--merge" => {
+                if merge {
+                    return Err(WilisError::CliUsage("duplicate option '--merge'".into()));
+                }
                 merge = true;
             }
             other => {
@@ -1553,59 +1602,140 @@ fn parse_vault_cmd(args: &[String]) -> Result<Command> {
 
     let action = match sub {
         "init" => {
-            if name.is_some() || value.is_some() {
-                return Err(WilisError::CliUsage(
-                    "vault init does not accept --name or --value".into(),
-                ));
-            }
+            reject_flags(
+                "vault init",
+                &[
+                    ("--name", name.is_some()),
+                    ("--value", value.is_some()),
+                    ("--query", query.is_some()),
+                    ("--new-pass", new_pass.is_some()),
+                    ("--new-keyfile", new_keyfile.is_some()),
+                    ("--new-strength", new_strength.is_some()),
+                    ("--period", period.is_some()),
+                    ("--digits", digits.is_some()),
+                    ("--out", out_path.is_some()),
+                    ("--in", in_path.is_some()),
+                    ("--merge", merge),
+                ],
+            )?;
             VaultAction::Init
         }
-        "set" => VaultAction::Set {
-            name: name.ok_or_else(|| WilisError::CliUsage("vault set requires --name <KEY>".into()))?,
-            value: value
-                .ok_or_else(|| WilisError::CliUsage("vault set requires --value <VAL>".into()))?
-                .into_inner(),
-        },
-        "get" => {
-            if value.is_some() {
-                return Err(WilisError::CliUsage(
-                    "vault get does not accept --value".into(),
-                ));
+        "set" => {
+            reject_flags(
+                "vault set",
+                &[
+                    ("--query", query.is_some()),
+                    ("--new-pass", new_pass.is_some()),
+                    ("--new-keyfile", new_keyfile.is_some()),
+                    ("--new-strength", new_strength.is_some()),
+                    ("--period", period.is_some()),
+                    ("--digits", digits.is_some()),
+                    ("--out", out_path.is_some()),
+                    ("--in", in_path.is_some()),
+                    ("--merge", merge),
+                ],
+            )?;
+            VaultAction::Set {
+                name: name.ok_or_else(|| WilisError::CliUsage("vault set requires --name <KEY>".into()))?,
+                value: value
+                    .ok_or_else(|| WilisError::CliUsage("vault set requires --value <VAL>".into()))?
+                    .into_inner(),
             }
+        }
+        "get" => {
+            reject_flags(
+                "vault get",
+                &[
+                    ("--value", value.is_some()),
+                    ("--query", query.is_some()),
+                    ("--new-pass", new_pass.is_some()),
+                    ("--new-keyfile", new_keyfile.is_some()),
+                    ("--new-strength", new_strength.is_some()),
+                    ("--period", period.is_some()),
+                    ("--digits", digits.is_some()),
+                    ("--out", out_path.is_some()),
+                    ("--in", in_path.is_some()),
+                    ("--merge", merge),
+                ],
+            )?;
             VaultAction::Get {
                 name: name.ok_or_else(|| WilisError::CliUsage("vault get requires --name <KEY>".into()))?,
             }
         }
         "list" => {
-            if name.is_some() || value.is_some() {
-                return Err(WilisError::CliUsage(
-                    "vault list does not accept --name or --value".into(),
-                ));
-            }
+            reject_flags(
+                "vault list",
+                &[
+                    ("--name", name.is_some()),
+                    ("--value", value.is_some()),
+                    ("--query", query.is_some()),
+                    ("--new-pass", new_pass.is_some()),
+                    ("--new-keyfile", new_keyfile.is_some()),
+                    ("--new-strength", new_strength.is_some()),
+                    ("--period", period.is_some()),
+                    ("--digits", digits.is_some()),
+                    ("--out", out_path.is_some()),
+                    ("--in", in_path.is_some()),
+                    ("--merge", merge),
+                ],
+            )?;
             VaultAction::List
         }
         "search" => {
-            if name.is_some() || value.is_some() {
-                return Err(WilisError::CliUsage(
-                    "vault search uses --query, not --name or --value".into(),
-                ));
-            }
+            reject_flags(
+                "vault search",
+                &[
+                    ("--name", name.is_some()),
+                    ("--value", value.is_some()),
+                    ("--new-pass", new_pass.is_some()),
+                    ("--new-keyfile", new_keyfile.is_some()),
+                    ("--new-strength", new_strength.is_some()),
+                    ("--period", period.is_some()),
+                    ("--digits", digits.is_some()),
+                    ("--out", out_path.is_some()),
+                    ("--in", in_path.is_some()),
+                    ("--merge", merge),
+                ],
+            )?;
             VaultAction::Search {
                 query: query
                     .ok_or_else(|| WilisError::CliUsage("vault search requires --query <TEXT>".into()))?,
             }
         }
         "del" | "delete" | "rm" => {
-            if value.is_some() {
-                return Err(WilisError::CliUsage(
-                    "vault del does not accept --value".into(),
-                ));
-            }
+            reject_flags(
+                "vault del",
+                &[
+                    ("--value", value.is_some()),
+                    ("--query", query.is_some()),
+                    ("--new-pass", new_pass.is_some()),
+                    ("--new-keyfile", new_keyfile.is_some()),
+                    ("--new-strength", new_strength.is_some()),
+                    ("--period", period.is_some()),
+                    ("--digits", digits.is_some()),
+                    ("--out", out_path.is_some()),
+                    ("--in", in_path.is_some()),
+                    ("--merge", merge),
+                ],
+            )?;
             VaultAction::Delete {
                 name: name.ok_or_else(|| WilisError::CliUsage("vault del requires --name <KEY>".into()))?,
             }
         }
         "rekey" => {
+            reject_flags(
+                "vault rekey",
+                &[
+                    ("--name", name.is_some()),
+                    ("--value", value.is_some()),
+                    ("--query", query.is_some()),
+                    ("--period", period.is_some()),
+                    ("--digits", digits.is_some()),
+                    ("--out", out_path.is_some()),
+                    ("--in", in_path.is_some()),
+                    ("--merge", merge),
+                ],
+            )?;
             let nkf = match new_keyfile {
                 Some(ref p) => {
                     if paths_refer_to_same_file(Path::new(p), Path::new(&vault_path)) {
@@ -1629,20 +1759,68 @@ fn parse_vault_cmd(args: &[String]) -> Result<Command> {
                 new_strength,
             }
         }
-        "totp" => VaultAction::Totp {
-            name: name.ok_or_else(|| WilisError::CliUsage("vault totp requires --name <KEY>".into()))?,
-            period: period.unwrap_or(30),
-            digits: digits.unwrap_or(6),
-        },
-        "export" => VaultAction::Export {
-            out_path: out_path
-                .ok_or_else(|| WilisError::CliUsage("vault export requires --out <FILE>".into()))?,
-        },
-        "import" => VaultAction::Import {
-            in_path: in_path
-                .ok_or_else(|| WilisError::CliUsage("vault import requires --in <FILE>".into()))?,
-            merge,
-        },
+        "totp" => {
+            reject_flags(
+                "vault totp",
+                &[
+                    ("--value", value.is_some()),
+                    ("--query", query.is_some()),
+                    ("--new-pass", new_pass.is_some()),
+                    ("--new-keyfile", new_keyfile.is_some()),
+                    ("--new-strength", new_strength.is_some()),
+                    ("--out", out_path.is_some()),
+                    ("--in", in_path.is_some()),
+                    ("--merge", merge),
+                ],
+            )?;
+            VaultAction::Totp {
+                name: name.ok_or_else(|| WilisError::CliUsage("vault totp requires --name <KEY>".into()))?,
+                period: period.unwrap_or(30),
+                digits: digits.unwrap_or(6),
+            }
+        }
+        "export" => {
+            reject_flags(
+                "vault export",
+                &[
+                    ("--name", name.is_some()),
+                    ("--value", value.is_some()),
+                    ("--query", query.is_some()),
+                    ("--new-pass", new_pass.is_some()),
+                    ("--new-keyfile", new_keyfile.is_some()),
+                    ("--new-strength", new_strength.is_some()),
+                    ("--period", period.is_some()),
+                    ("--digits", digits.is_some()),
+                    ("--in", in_path.is_some()),
+                    ("--merge", merge),
+                ],
+            )?;
+            VaultAction::Export {
+                out_path: out_path
+                    .ok_or_else(|| WilisError::CliUsage("vault export requires --out <FILE>".into()))?,
+            }
+        }
+        "import" => {
+            reject_flags(
+                "vault import",
+                &[
+                    ("--name", name.is_some()),
+                    ("--value", value.is_some()),
+                    ("--query", query.is_some()),
+                    ("--new-pass", new_pass.is_some()),
+                    ("--new-keyfile", new_keyfile.is_some()),
+                    ("--new-strength", new_strength.is_some()),
+                    ("--period", period.is_some()),
+                    ("--digits", digits.is_some()),
+                    ("--out", out_path.is_some()),
+                ],
+            )?;
+            VaultAction::Import {
+                in_path: in_path
+                    .ok_or_else(|| WilisError::CliUsage("vault import requires --in <FILE>".into()))?,
+                merge,
+            }
+        }
         other => {
             return Err(WilisError::CliUsage(format!(
                 "unknown vault subcommand '{other}' (expected: init, set, get, list, search, del, rekey, totp, export, import)"
@@ -1837,8 +2015,7 @@ fn parse_split_key(args: &[String]) -> Result<Command> {
     let threshold = threshold
         .ok_or_else(|| WilisError::CliUsage("split-key requires --threshold <K>".into()))?;
     let secret_hex = secret_hex
-        .ok_or_else(|| WilisError::CliUsage("split-key requires --secret <HEX>".into()))?
-        .into_inner();
+        .ok_or_else(|| WilisError::CliUsage("split-key requires --secret <HEX>".into()))?;
     Ok(Command::SplitKey {
         secret_hex,
         total,
@@ -1853,7 +2030,7 @@ fn parse_combine_key(args: &[String]) -> Result<Command> {
         ));
     }
     Ok(Command::CombineKey {
-        shares: args.to_vec(),
+        shares: args.iter().cloned().map(ZeroizeStr).collect(),
     })
 }
 
@@ -1861,7 +2038,7 @@ fn parse_mac_cmd(args: &[String], verify: bool) -> Result<Command> {
     let mut key: Option<SecretKey> = None;
     let mut tag_hex: Option<String> = None;
     let mut file_path: Option<String> = None;
-    let mut text: Option<String> = None;
+    let mut text: Option<ZeroizeStr> = None;
 
     let mut i = 0;
     let mut end_of_opts = false;
@@ -1903,7 +2080,7 @@ fn parse_mac_cmd(args: &[String], verify: bool) -> Result<Command> {
                 "unexpected extra positional argument".into(),
             ));
         }
-        text = Some(arg.to_string());
+        text = Some(ZeroizeStr(arg.to_string()));
         i += 1;
     }
 
@@ -2100,6 +2277,9 @@ fn parse_keywrap_cmd(args: &[String], protect: bool) -> Result<Command> {
                 set_once(&mut pass, ZeroizeStr(req_val(args, i, "--pass")?), "--pass")?;
             }
             "--pass-prompt" => {
+                if pass_prompt {
+                    return Err(WilisError::CliUsage("duplicate option '--pass-prompt'".into()));
+                }
                 pass_prompt = true;
             }
             "--keyfile" => {
@@ -2117,6 +2297,11 @@ fn parse_keywrap_cmd(args: &[String], protect: bool) -> Result<Command> {
             other => return Err(WilisError::CliUsage(format!("unknown option '{other}'"))),
         }
         i += 1;
+    }
+    if !protect && strength.is_some() {
+        return Err(WilisError::CliUsage(
+            "key-unlock does not accept option '--strength'".into(),
+        ));
     }
     let in_path = in_path.ok_or_else(|| WilisError::CliUsage("missing --in <FILE>".into()))?;
     let out_path = out_path.ok_or_else(|| WilisError::CliUsage("missing --out <FILE>".into()))?;
@@ -2195,28 +2380,77 @@ fn parse_keyring_cmd(args: &[String]) -> Result<Command> {
     let file_path =
         file_path.ok_or_else(|| WilisError::CliUsage("keyring requires --file <RING.wkrn>".into()))?;
     let action = match sub {
-        "add" => KeyringAction::Add {
-            name: name.ok_or_else(|| WilisError::CliUsage("keyring add requires --name <N>".into()))?,
-            pk_path: pk_path
-                .ok_or_else(|| WilisError::CliUsage("keyring add requires --pk <FILE>".into()))?,
-            expires_days,
-        },
-        "list" => KeyringAction::List,
-        "revoke" => KeyringAction::Revoke {
-            name: name
-                .ok_or_else(|| WilisError::CliUsage("keyring revoke requires --name <N>".into()))?,
-            reason: reason.unwrap_or_else(|| "revoked".into()),
-        },
-        "remove" | "rm" | "del" => KeyringAction::Remove {
-            name: name
-                .ok_or_else(|| WilisError::CliUsage("keyring remove requires --name <N>".into()))?,
-        },
-        "export" => KeyringAction::Export {
-            name: name
-                .ok_or_else(|| WilisError::CliUsage("keyring export requires --name <N>".into()))?,
-            out_path: out_path
-                .ok_or_else(|| WilisError::CliUsage("keyring export requires --out <FILE>".into()))?,
-        },
+        "add" => {
+            reject_flags(
+                "keyring add",
+                &[("--reason", reason.is_some()), ("--out", out_path.is_some())],
+            )?;
+            KeyringAction::Add {
+                name: name.ok_or_else(|| WilisError::CliUsage("keyring add requires --name <N>".into()))?,
+                pk_path: pk_path
+                    .ok_or_else(|| WilisError::CliUsage("keyring add requires --pk <FILE>".into()))?,
+                expires_days,
+            }
+        }
+        "list" => {
+            reject_flags(
+                "keyring list",
+                &[
+                    ("--name", name.is_some()),
+                    ("--pk", pk_path.is_some()),
+                    ("--expires-days", expires_days.is_some()),
+                    ("--reason", reason.is_some()),
+                    ("--out", out_path.is_some()),
+                ],
+            )?;
+            KeyringAction::List
+        }
+        "revoke" => {
+            reject_flags(
+                "keyring revoke",
+                &[
+                    ("--pk", pk_path.is_some()),
+                    ("--expires-days", expires_days.is_some()),
+                    ("--out", out_path.is_some()),
+                ],
+            )?;
+            KeyringAction::Revoke {
+                name: name
+                    .ok_or_else(|| WilisError::CliUsage("keyring revoke requires --name <N>".into()))?,
+                reason: reason.unwrap_or_else(|| "revoked".into()),
+            }
+        }
+        "remove" | "rm" | "del" => {
+            reject_flags(
+                "keyring remove",
+                &[
+                    ("--pk", pk_path.is_some()),
+                    ("--expires-days", expires_days.is_some()),
+                    ("--reason", reason.is_some()),
+                    ("--out", out_path.is_some()),
+                ],
+            )?;
+            KeyringAction::Remove {
+                name: name
+                    .ok_or_else(|| WilisError::CliUsage("keyring remove requires --name <N>".into()))?,
+            }
+        }
+        "export" => {
+            reject_flags(
+                "keyring export",
+                &[
+                    ("--pk", pk_path.is_some()),
+                    ("--expires-days", expires_days.is_some()),
+                    ("--reason", reason.is_some()),
+                ],
+            )?;
+            KeyringAction::Export {
+                name: name
+                    .ok_or_else(|| WilisError::CliUsage("keyring export requires --name <N>".into()))?,
+                out_path: out_path
+                    .ok_or_else(|| WilisError::CliUsage("keyring export requires --out <FILE>".into()))?,
+            }
+        }
         other => {
             return Err(WilisError::CliUsage(format!(
                 "unknown keyring subcommand '{other}'"
@@ -2263,10 +2497,20 @@ fn parse_stego_cmd(args: &[String]) -> Result<Command> {
     }
 
     let action = match sub {
-        "capacity" => StegoAction::Capacity {
-            cover: cover
-                .ok_or_else(|| WilisError::CliUsage("stego capacity requires --cover <FILE>".into()))?,
-        },
+        "capacity" => {
+            reject_flags(
+                "stego capacity",
+                &[
+                    ("--in", in_file.is_some()),
+                    ("--out", out_file.is_some()),
+                    ("--key", key.is_some()),
+                ],
+            )?;
+            StegoAction::Capacity {
+                cover: cover
+                    .ok_or_else(|| WilisError::CliUsage("stego capacity requires --cover <FILE>".into()))?,
+            }
+        }
         "embed" => StegoAction::Embed {
             cover: cover
                 .ok_or_else(|| WilisError::CliUsage("stego embed requires --cover <FILE>".into()))?,
@@ -2277,14 +2521,17 @@ fn parse_stego_cmd(args: &[String]) -> Result<Command> {
             key: key
                 .ok_or_else(|| WilisError::CliUsage("stego embed requires --key <64-HEX>".into()))?,
         },
-        "extract" => StegoAction::Extract {
-            in_file: in_file
-                .ok_or_else(|| WilisError::CliUsage("stego extract requires --in <FILE>".into()))?,
-            out_file: out_file
-                .ok_or_else(|| WilisError::CliUsage("stego extract requires --out <FILE>".into()))?,
-            key: key
-                .ok_or_else(|| WilisError::CliUsage("stego extract requires --key <64-HEX>".into()))?,
-        },
+        "extract" => {
+            reject_flags("stego extract", &[("--cover", cover.is_some())])?;
+            StegoAction::Extract {
+                in_file: in_file
+                    .ok_or_else(|| WilisError::CliUsage("stego extract requires --in <FILE>".into()))?,
+                out_file: out_file
+                    .ok_or_else(|| WilisError::CliUsage("stego extract requires --out <FILE>".into()))?,
+                key: key
+                    .ok_or_else(|| WilisError::CliUsage("stego extract requires --key <64-HEX>".into()))?,
+            }
+        }
         other => {
             return Err(WilisError::CliUsage(format!(
                 "unknown stego subcommand '{other}'"
@@ -2305,10 +2552,13 @@ fn parse_hidden_cmd(args: &[String]) -> Result<Command> {
     let mut out_file: Option<String> = None;
     let mut size: Option<usize> = None;
     let mut decoy_pass: Option<ZeroizeStr> = None;
+    let mut decoy_pass_prompt = false;
     let mut decoy_in: Option<String> = None;
     let mut hidden_pass: Option<ZeroizeStr> = None;
+    let mut hidden_pass_prompt = false;
     let mut hidden_in: Option<String> = None;
     let mut pass: Option<ZeroizeStr> = None;
+    let mut pass_prompt = false;
     let mut strength: Option<KdfStrength> = None;
 
     let mut i = 1;
@@ -2337,6 +2587,14 @@ fn parse_hidden_cmd(args: &[String]) -> Result<Command> {
                     "--decoy-pass",
                 )?;
             }
+            "--decoy-pass-prompt" => {
+                if decoy_pass_prompt {
+                    return Err(WilisError::CliUsage(
+                        "duplicate option '--decoy-pass-prompt'".into(),
+                    ));
+                }
+                decoy_pass_prompt = true;
+            }
             "--decoy-in" => {
                 i += 1;
                 set_once(&mut decoy_in, req_val(args, i, "--decoy-in")?, "--decoy-in")?;
@@ -2349,6 +2607,14 @@ fn parse_hidden_cmd(args: &[String]) -> Result<Command> {
                     "--hidden-pass",
                 )?;
             }
+            "--hidden-pass-prompt" => {
+                if hidden_pass_prompt {
+                    return Err(WilisError::CliUsage(
+                        "duplicate option '--hidden-pass-prompt'".into(),
+                    ));
+                }
+                hidden_pass_prompt = true;
+            }
             "--hidden-in" => {
                 i += 1;
                 set_once(&mut hidden_in, req_val(args, i, "--hidden-in")?, "--hidden-in")?;
@@ -2356,6 +2622,12 @@ fn parse_hidden_cmd(args: &[String]) -> Result<Command> {
             "--pass" => {
                 i += 1;
                 set_once(&mut pass, ZeroizeStr(req_val(args, i, "--pass")?), "--pass")?;
+            }
+            "--pass-prompt" => {
+                if pass_prompt {
+                    return Err(WilisError::CliUsage("duplicate option '--pass-prompt'".into()));
+                }
+                pass_prompt = true;
             }
             "--strength" => {
                 i += 1;
@@ -2371,29 +2643,107 @@ fn parse_hidden_cmd(args: &[String]) -> Result<Command> {
     }
 
     match sub {
-        "create" => Ok(Command::HiddenCreate {
-            out_file: out_file
-                .ok_or_else(|| WilisError::CliUsage("hidden create requires --out <FILE>".into()))?,
-            size: size.unwrap_or(65_536),
-            decoy_pass: decoy_pass
-                .ok_or_else(|| WilisError::CliUsage("hidden create requires --decoy-pass".into()))?,
-            decoy_in: decoy_in
-                .ok_or_else(|| WilisError::CliUsage("hidden create requires --decoy-in".into()))?,
-            hidden_pass: hidden_pass
-                .ok_or_else(|| WilisError::CliUsage("hidden create requires --hidden-pass".into()))?,
-            hidden_in: hidden_in
-                .ok_or_else(|| WilisError::CliUsage("hidden create requires --hidden-in".into()))?,
-            strength: strength.unwrap_or(KdfStrength::Interactive),
-        }),
-        "open" => Ok(Command::HiddenOpen {
-            in_file: in_file
-                .ok_or_else(|| WilisError::CliUsage("hidden open requires --in <FILE>".into()))?,
-            out_file: out_file
-                .ok_or_else(|| WilisError::CliUsage("hidden open requires --out <FILE>".into()))?,
-            pass: pass
-                .ok_or_else(|| WilisError::CliUsage("hidden open requires --pass <P>".into()))?,
-            strength: strength.unwrap_or(KdfStrength::Interactive),
-        }),
+        "create" => {
+            reject_flags(
+                "hidden create",
+                &[
+                    ("--in", in_file.is_some()),
+                    ("--pass", pass.is_some()),
+                    ("--pass-prompt", pass_prompt),
+                ],
+            )?;
+            if decoy_pass.is_some() && decoy_pass_prompt {
+                return Err(WilisError::CliUsage(
+                    "cannot combine --decoy-pass with --decoy-pass-prompt".into(),
+                ));
+            }
+            if hidden_pass.is_some() && hidden_pass_prompt {
+                return Err(WilisError::CliUsage(
+                    "cannot combine --hidden-pass with --hidden-pass-prompt".into(),
+                ));
+            }
+            let out_file = out_file
+                .ok_or_else(|| WilisError::CliUsage("hidden create requires --out <FILE>".into()))?;
+            let decoy_in = decoy_in
+                .ok_or_else(|| WilisError::CliUsage("hidden create requires --decoy-in".into()))?;
+            let hidden_in = hidden_in
+                .ok_or_else(|| WilisError::CliUsage("hidden create requires --hidden-in".into()))?;
+            let decoy_pass = if decoy_pass_prompt {
+                ZeroizeStr(read_hidden_passphrase("Enter decoy passphrase: ", true)?)
+            } else {
+                let p = decoy_pass.ok_or_else(|| {
+                    WilisError::CliUsage(
+                        "hidden create requires --decoy-pass or --decoy-pass-prompt".into(),
+                    )
+                })?;
+                if p.as_str().is_empty() {
+                    return Err(WilisError::InvalidKey("decoy passphrase must not be empty".into()));
+                }
+                p
+            };
+            let hidden_pass = if hidden_pass_prompt {
+                ZeroizeStr(read_hidden_passphrase("Enter hidden passphrase: ", true)?)
+            } else {
+                let p = hidden_pass.ok_or_else(|| {
+                    WilisError::CliUsage(
+                        "hidden create requires --hidden-pass or --hidden-pass-prompt".into(),
+                    )
+                })?;
+                if p.as_str().is_empty() {
+                    return Err(WilisError::InvalidKey("hidden passphrase must not be empty".into()));
+                }
+                p
+            };
+            Ok(Command::HiddenCreate {
+                out_file,
+                size: size.unwrap_or(65_536),
+                decoy_pass,
+                decoy_in,
+                hidden_pass,
+                hidden_in,
+                strength: strength.unwrap_or(KdfStrength::Interactive),
+            })
+        }
+        "open" => {
+            reject_flags(
+                "hidden open",
+                &[
+                    ("--size", size.is_some()),
+                    ("--decoy-pass", decoy_pass.is_some()),
+                    ("--decoy-pass-prompt", decoy_pass_prompt),
+                    ("--decoy-in", decoy_in.is_some()),
+                    ("--hidden-pass", hidden_pass.is_some()),
+                    ("--hidden-pass-prompt", hidden_pass_prompt),
+                    ("--hidden-in", hidden_in.is_some()),
+                ],
+            )?;
+            if pass.is_some() && pass_prompt {
+                return Err(WilisError::CliUsage(
+                    "cannot combine --pass with --pass-prompt".into(),
+                ));
+            }
+            let in_file = in_file
+                .ok_or_else(|| WilisError::CliUsage("hidden open requires --in <FILE>".into()))?;
+            let out_file = out_file
+                .ok_or_else(|| WilisError::CliUsage("hidden open requires --out <FILE>".into()))?;
+            let pass = if pass_prompt {
+                ZeroizeStr(read_hidden_passphrase("Enter passphrase: ", false)?)
+            } else {
+                let p = pass.ok_or_else(|| {
+                    WilisError::CliUsage("hidden open requires --pass <P> or --pass-prompt".into())
+                })?;
+                if p.as_str().is_empty() {
+                    return Err(WilisError::InvalidKey("passphrase must not be empty".into()));
+                }
+                p
+            };
+            Ok(Command::HiddenOpen {
+                in_file,
+                out_file,
+                pass,
+                strength: strength.unwrap_or(KdfStrength::Interactive),
+            })
+        }
         other => Err(WilisError::CliUsage(format!(
             "unknown hidden subcommand '{other}' (expected create or open)"
         ))),
@@ -2404,6 +2754,7 @@ fn parse_send_cmd(args: &[String]) -> Result<Command> {
     let mut addr: Option<String> = None;
     let mut file_path: Option<String> = None;
     let mut pass: Option<ZeroizeStr> = None;
+    let mut pass_prompt = false;
     let mut strength: Option<KdfStrength> = None;
     let mut sign_sk: Option<String> = None;
     let mut peer_pk: Option<String> = None;
@@ -2422,6 +2773,12 @@ fn parse_send_cmd(args: &[String]) -> Result<Command> {
             "--pass" => {
                 i += 1;
                 set_once(&mut pass, ZeroizeStr(req_val(args, i, "--pass")?), "--pass")?;
+            }
+            "--pass-prompt" => {
+                if pass_prompt {
+                    return Err(WilisError::CliUsage("duplicate option '--pass-prompt'".into()));
+                }
+                pass_prompt = true;
             }
             "--strength" => {
                 i += 1;
@@ -2447,19 +2804,45 @@ fn parse_send_cmd(args: &[String]) -> Result<Command> {
     let addr = addr.ok_or_else(|| WilisError::CliUsage("send requires --addr <HOST:PORT>".into()))?;
     let file_path =
         file_path.ok_or_else(|| WilisError::CliUsage("send requires --in <FILE>".into()))?;
-    let mode = if let Some(p) = pass {
+    let has_pake = pass.is_some() || pass_prompt;
+    let has_pki = sign_sk.is_some() || peer_pk.is_some();
+    if has_pake && has_pki {
+        return Err(WilisError::CliUsage(
+            "cannot combine PAKE (--pass/--pass-prompt) with PKI (--sign-sk/--peer-pk)".into(),
+        ));
+    }
+    if pass.is_some() && pass_prompt {
+        return Err(WilisError::CliUsage(
+            "cannot combine --pass with --pass-prompt".into(),
+        ));
+    }
+    let mode = if has_pake {
+        let passphrase = if pass_prompt {
+            read_hidden_passphrase("Enter PAKE passphrase: ", false)?
+        } else {
+            let p = pass.expect("checked has_pake").into_inner();
+            if p.is_empty() {
+                return Err(WilisError::InvalidKey("passphrase must not be empty".into()));
+            }
+            p
+        };
         NetAuthMode::Pake {
-            passphrase: p.into_inner(),
+            passphrase,
             strength: strength.unwrap_or(KdfStrength::Interactive),
         }
     } else if let (Some(sk), Some(pk)) = (sign_sk, peer_pk) {
+        if strength.is_some() {
+            return Err(WilisError::CliUsage(
+                "send in PKI mode does not accept option '--strength'".into(),
+            ));
+        }
         NetAuthMode::PkiSend {
             sign_sk_path: sk,
             peer_kem_pk_path: pk,
         }
     } else {
         return Err(WilisError::CliUsage(
-            "send requires either --pass <P> (PAKE) or --sign-sk <F.wsk> --peer-pk <F.wkp>".into(),
+            "send requires either --pass <P> / --pass-prompt (PAKE) or --sign-sk <F.wsk> --peer-pk <F.wkp>".into(),
         ));
     };
 
@@ -2474,6 +2857,7 @@ fn parse_recv_cmd(args: &[String]) -> Result<Command> {
     let mut listen: Option<String> = None;
     let mut out_dir: Option<String> = None;
     let mut pass: Option<ZeroizeStr> = None;
+    let mut pass_prompt = false;
     let mut kem_sk: Option<String> = None;
     let mut peer_vk: Option<String> = None;
 
@@ -2492,6 +2876,12 @@ fn parse_recv_cmd(args: &[String]) -> Result<Command> {
                 i += 1;
                 set_once(&mut pass, ZeroizeStr(req_val(args, i, "--pass")?), "--pass")?;
             }
+            "--pass-prompt" => {
+                if pass_prompt {
+                    return Err(WilisError::CliUsage("duplicate option '--pass-prompt'".into()));
+                }
+                pass_prompt = true;
+            }
             "--kem-sk" => {
                 i += 1;
                 set_once(&mut kem_sk, req_val(args, i, "--kem-sk")?, "--kem-sk")?;
@@ -2509,9 +2899,30 @@ fn parse_recv_cmd(args: &[String]) -> Result<Command> {
         listen.ok_or_else(|| WilisError::CliUsage("recv requires --listen <HOST:PORT>".into()))?;
     let out_dir =
         out_dir.ok_or_else(|| WilisError::CliUsage("recv requires --out-dir <DIR>".into()))?;
-    let mode = if let Some(p) = pass {
+    let has_pake = pass.is_some() || pass_prompt;
+    let has_pki = kem_sk.is_some() || peer_vk.is_some();
+    if has_pake && has_pki {
+        return Err(WilisError::CliUsage(
+            "cannot combine PAKE (--pass/--pass-prompt) with PKI (--kem-sk/--peer-vk)".into(),
+        ));
+    }
+    if pass.is_some() && pass_prompt {
+        return Err(WilisError::CliUsage(
+            "cannot combine --pass with --pass-prompt".into(),
+        ));
+    }
+    let mode = if has_pake {
+        let passphrase = if pass_prompt {
+            read_hidden_passphrase("Enter PAKE passphrase: ", false)?
+        } else {
+            let p = pass.expect("checked has_pake").into_inner();
+            if p.is_empty() {
+                return Err(WilisError::InvalidKey("passphrase must not be empty".into()));
+            }
+            p
+        };
         NetAuthMode::Pake {
-            passphrase: p.into_inner(),
+            passphrase,
             strength: KdfStrength::Interactive,
         }
     } else if let (Some(sk), Some(vk)) = (kem_sk, peer_vk) {
@@ -2521,7 +2932,7 @@ fn parse_recv_cmd(args: &[String]) -> Result<Command> {
         }
     } else {
         return Err(WilisError::CliUsage(
-            "recv requires either --pass <P> (PAKE) or --kem-sk <F.wks> --peer-vk <F.wpk>".into(),
+            "recv requires either --pass <P> / --pass-prompt (PAKE) or --kem-sk <F.wks> --peer-vk <F.wpk>".into(),
         ));
     };
 
@@ -2566,6 +2977,9 @@ fn parse_ratchet_cmd(args: &[String]) -> Result<Command> {
                 set_once(&mut pass, ZeroizeStr(req_val(args, i, "--pass")?), "--pass")?;
             }
             "--pass-prompt" => {
+                if pass_prompt {
+                    return Err(WilisError::CliUsage("duplicate option '--pass-prompt'".into()));
+                }
                 pass_prompt = true;
             }
             "--keyfile" => {
@@ -2619,47 +3033,128 @@ fn parse_ratchet_cmd(args: &[String]) -> Result<Command> {
 
     let state_path =
         state.ok_or_else(|| WilisError::CliUsage("ratchet requires --state <FILE.wrst>".into()))?;
+    if let Some(ref kf) = keyfile {
+        if paths_refer_to_same_file(Path::new(kf), Path::new(&state_path)) {
+            return Err(WilisError::InvalidParameters(
+                "ratchet state path must not overwrite the 2FA keyfile".into(),
+            ));
+        }
+    }
     let action = match sub {
-        "init" => RatchetAction::Init {
-            sign_sk_path: sign_sk
-                .ok_or_else(|| WilisError::CliUsage("ratchet init requires --sign-sk".into()))?,
-            peer_kem_pk_path: peer_pk
-                .ok_or_else(|| WilisError::CliUsage("ratchet init requires --peer-pk".into()))?,
-            handshake_out: out_path
-                .ok_or_else(|| WilisError::CliUsage("ratchet init requires --out <HS.whsh>".into()))?,
-            context: context.unwrap_or_else(|| "wilis-ratchet-v1".into()),
-        },
-        "accept" => RatchetAction::Accept {
-            kem_sk_path: kem_sk
-                .ok_or_else(|| WilisError::CliUsage("ratchet accept requires --kem-sk".into()))?,
-            peer_vk_path: peer_vk
-                .ok_or_else(|| WilisError::CliUsage("ratchet accept requires --peer-vk".into()))?,
-            handshake_in: in_path
-                .ok_or_else(|| WilisError::CliUsage("ratchet accept requires --in <HS.whsh>".into()))?,
-            context: context.unwrap_or_else(|| "wilis-ratchet-v1".into()),
-        },
-        "encrypt" => RatchetAction::Encrypt {
-            in_path: in_path
-                .ok_or_else(|| WilisError::CliUsage("ratchet encrypt requires --in <FILE>".into()))?,
-            out_path: out_path
-                .ok_or_else(|| WilisError::CliUsage("ratchet encrypt requires --out <PKT>".into()))?,
-            aad: aad.unwrap_or_default(),
-        },
-        "decrypt" => RatchetAction::Decrypt {
-            in_path: in_path
-                .ok_or_else(|| WilisError::CliUsage("ratchet decrypt requires --in <PKT>".into()))?,
-            out_path: out_path
-                .ok_or_else(|| WilisError::CliUsage("ratchet decrypt requires --out <FILE>".into()))?,
-            aad: aad.unwrap_or_default(),
-        },
-        "rekey" => RatchetAction::Rekey {
-            out_path: out_path
-                .ok_or_else(|| WilisError::CliUsage("ratchet rekey requires --out <REKEY>".into()))?,
-        },
-        "apply-rekey" => RatchetAction::ApplyRekey {
-            in_path: in_path
-                .ok_or_else(|| WilisError::CliUsage("ratchet apply-rekey requires --in <REKEY>".into()))?,
-        },
+        "init" => {
+            reject_flags(
+                "ratchet init",
+                &[
+                    ("--kem-sk", kem_sk.is_some()),
+                    ("--peer-vk", peer_vk.is_some()),
+                    ("--in", in_path.is_some()),
+                    ("--aad", aad.is_some()),
+                ],
+            )?;
+            RatchetAction::Init {
+                sign_sk_path: sign_sk
+                    .ok_or_else(|| WilisError::CliUsage("ratchet init requires --sign-sk".into()))?,
+                peer_kem_pk_path: peer_pk
+                    .ok_or_else(|| WilisError::CliUsage("ratchet init requires --peer-pk".into()))?,
+                handshake_out: out_path
+                    .ok_or_else(|| WilisError::CliUsage("ratchet init requires --out <HS.whsh>".into()))?,
+                context: context.unwrap_or_else(|| "wilis-ratchet-v1".into()),
+            }
+        }
+        "accept" => {
+            reject_flags(
+                "ratchet accept",
+                &[
+                    ("--sign-sk", sign_sk.is_some()),
+                    ("--peer-pk", peer_pk.is_some()),
+                    ("--out", out_path.is_some()),
+                    ("--aad", aad.is_some()),
+                ],
+            )?;
+            RatchetAction::Accept {
+                kem_sk_path: kem_sk
+                    .ok_or_else(|| WilisError::CliUsage("ratchet accept requires --kem-sk".into()))?,
+                peer_vk_path: peer_vk
+                    .ok_or_else(|| WilisError::CliUsage("ratchet accept requires --peer-vk".into()))?,
+                handshake_in: in_path
+                    .ok_or_else(|| WilisError::CliUsage("ratchet accept requires --in <HS.whsh>".into()))?,
+                context: context.unwrap_or_else(|| "wilis-ratchet-v1".into()),
+            }
+        }
+        "encrypt" => {
+            reject_flags(
+                "ratchet encrypt",
+                &[
+                    ("--sign-sk", sign_sk.is_some()),
+                    ("--kem-sk", kem_sk.is_some()),
+                    ("--peer-pk", peer_pk.is_some()),
+                    ("--peer-vk", peer_vk.is_some()),
+                    ("--context", context.is_some()),
+                ],
+            )?;
+            RatchetAction::Encrypt {
+                in_path: in_path
+                    .ok_or_else(|| WilisError::CliUsage("ratchet encrypt requires --in <FILE>".into()))?,
+                out_path: out_path
+                    .ok_or_else(|| WilisError::CliUsage("ratchet encrypt requires --out <PKT>".into()))?,
+                aad: aad.unwrap_or_default(),
+            }
+        }
+        "decrypt" => {
+            reject_flags(
+                "ratchet decrypt",
+                &[
+                    ("--sign-sk", sign_sk.is_some()),
+                    ("--kem-sk", kem_sk.is_some()),
+                    ("--peer-pk", peer_pk.is_some()),
+                    ("--peer-vk", peer_vk.is_some()),
+                    ("--context", context.is_some()),
+                ],
+            )?;
+            RatchetAction::Decrypt {
+                in_path: in_path
+                    .ok_or_else(|| WilisError::CliUsage("ratchet decrypt requires --in <PKT>".into()))?,
+                out_path: out_path
+                    .ok_or_else(|| WilisError::CliUsage("ratchet decrypt requires --out <FILE>".into()))?,
+                aad: aad.unwrap_or_default(),
+            }
+        }
+        "rekey" => {
+            reject_flags(
+                "ratchet rekey",
+                &[
+                    ("--sign-sk", sign_sk.is_some()),
+                    ("--kem-sk", kem_sk.is_some()),
+                    ("--peer-pk", peer_pk.is_some()),
+                    ("--peer-vk", peer_vk.is_some()),
+                    ("--in", in_path.is_some()),
+                    ("--aad", aad.is_some()),
+                    ("--context", context.is_some()),
+                ],
+            )?;
+            RatchetAction::Rekey {
+                out_path: out_path
+                    .ok_or_else(|| WilisError::CliUsage("ratchet rekey requires --out <REKEY>".into()))?,
+            }
+        }
+        "apply-rekey" => {
+            reject_flags(
+                "ratchet apply-rekey",
+                &[
+                    ("--sign-sk", sign_sk.is_some()),
+                    ("--kem-sk", kem_sk.is_some()),
+                    ("--peer-pk", peer_pk.is_some()),
+                    ("--peer-vk", peer_vk.is_some()),
+                    ("--out", out_path.is_some()),
+                    ("--aad", aad.is_some()),
+                    ("--context", context.is_some()),
+                ],
+            )?;
+            RatchetAction::ApplyRekey {
+                in_path: in_path
+                    .ok_or_else(|| WilisError::CliUsage("ratchet apply-rekey requires --in <REKEY>".into()))?,
+            }
+        }
         other => {
             return Err(WilisError::CliUsage(format!(
                 "unknown ratchet subcommand '{other}'"
@@ -2680,6 +3175,7 @@ fn parse_ratchet_cmd(args: &[String]) -> Result<Command> {
         state_path,
         auth,
         action,
+        explicit_strength: strength,
     })
 }
 

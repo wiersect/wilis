@@ -6,7 +6,8 @@ pub mod pq_session;
 pub mod session;
 
 pub use persist::{
-    load_pq_session, open_pq_session, save_pq_session, seal_pq_session, WRST_MAGIC, WRST_VERSION,
+    load_pq_session, load_pq_session_with_params, open_pq_session, open_pq_session_with_params,
+    save_pq_session, seal_pq_session, WRST_MAGIC, WRST_VERSION,
 };
 pub use pq_session::{
     HandshakeInit, PqMessagePacket, PqRatchetSession, PqRekeyPacket, PQ_REKEY_BYTES,

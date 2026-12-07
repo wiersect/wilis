@@ -1,5 +1,5 @@
-// Package wilis provides complete, zero-dependency Go (cgo) bindings for ALL 33 functions
-// exported by the native Wilis v0.7.0 C-ABI (`libwilis` + `include/wilis.h`).
+// Package wilis provides complete, zero-dependency Go (cgo) bindings for ALL 35 functions
+// exported by the native Wilis v0.7.1 C-ABI (`libwilis` + `include/wilis.h`).
 //
 // Build the shared library first:
 //
@@ -40,10 +40,13 @@ const (
 	SignPkBytes       = C.WILIS_SIGN_PK_BYTES
 	SignSkBytes       = C.WILIS_SIGN_SK_BYTES
 	SignMaxSigBytes   = C.WILIS_SIGN_MAX_SIG_BYTES
-	SlhPkBytes        = C.WILIS_SLH_PK_BYTES
-	SlhSkBytes        = C.WILIS_SLH_SK_BYTES
-	SlhSigBytes       = C.WILIS_SLH_SIG_BYTES
-	SigncryptOverhead = C.WILIS_SIGNCRYPT_OVERHEAD
+	SlhPkBytes           = C.WILIS_SLH_PK_BYTES
+	SlhSkBytes           = C.WILIS_SLH_SK_BYTES
+	SlhSigBytes          = C.WILIS_SLH_SIG_BYTES
+	SigncryptOverhead    = C.WILIS_SIGNCRYPT_OVERHEAD
+	KdfInteractiveBlocks = C.WILIS_KDF_INTERACTIVE_BLOCKS
+	KdfInteractivePasses = C.WILIS_KDF_INTERACTIVE_PASSES
+	SignDefaultHeight    = C.WILIS_SIGN_DEFAULT_HEIGHT
 )
 
 var (
@@ -183,6 +186,30 @@ func SivOpen(key [KeyBytes]byte, aad, ct []byte, tag [SivTagBytes]byte) ([]byte,
 	return pt, nil
 }
 
+func SivSealNonce(key [KeyBytes]byte, nonce [NonceBytes]byte, aad, pt []byte) ([]byte, [SivTagBytes]byte, error) {
+	ct := make([]byte, len(pt))
+	var tag [SivTagBytes]byte
+	rc := C.wilis_siv_seal_nonce(
+		(*C.uint8_t)(unsafe.Pointer(&key[0])), (*C.uint8_t)(unsafe.Pointer(&nonce[0])),
+		bytePtr(aad), C.size_t(len(aad)), bytePtr(pt), C.size_t(len(pt)),
+		bytePtr(ct), (*C.uint8_t)(unsafe.Pointer(&tag[0])),
+	)
+	return ct, tag, mapErr(rc)
+}
+
+func SivOpenNonce(key [KeyBytes]byte, nonce [NonceBytes]byte, aad, ct []byte, tag [SivTagBytes]byte) ([]byte, error) {
+	pt := make([]byte, len(ct))
+	rc := C.wilis_siv_open_nonce(
+		(*C.uint8_t)(unsafe.Pointer(&key[0])), (*C.uint8_t)(unsafe.Pointer(&nonce[0])),
+		bytePtr(aad), C.size_t(len(aad)), bytePtr(ct), C.size_t(len(ct)),
+		(*C.uint8_t)(unsafe.Pointer(&tag[0])), bytePtr(pt),
+	)
+	if err := mapErr(rc); err != nil {
+		return nil, err
+	}
+	return pt, nil
+}
+
 func KdfDerive(pass []byte, salt [SaltBytes]byte, memoryBlocks, passes uint32) ([KeyBytes]byte, error) {
 	var out [KeyBytes]byte
 	rc := C.wilis_kdf_derive(bytePtr(pass), C.size_t(len(pass)), (*C.uint8_t)(unsafe.Pointer(&salt[0])),
@@ -290,6 +317,9 @@ func Unsigncrypt(senderPk [SlhPkBytes]byte, recipientSk [KemSkBytes]byte, aad, p
 }
 
 func TotpAt(secret []byte, unixSecs, period uint64, digits uint32) (string, uint64, error) {
+	if digits < 6 || digits > 8 {
+		return "", 0, ErrInvalidArg
+	}
 	var buf [16]byte
 	var rem C.uint64_t
 	rc := C.wilis_totp_at(bytePtr(secret), C.size_t(len(secret)), C.uint64_t(unixSecs), C.uint64_t(period),
@@ -368,8 +398,14 @@ func LzCompress(data []byte) ([]byte, error) {
 }
 
 func LzDecompress(data []byte, maxOut int) ([]byte, error) {
+	if maxOut < 0 {
+		return nil, ErrInvalidArg
+	}
 	var needed C.size_t
 	rc := C.wilis_lz_decompress(bytePtr(data), C.size_t(len(data)), C.size_t(maxOut), nil, 0, &needed)
+	if rc == C.WILIS_OK && needed == 0 {
+		return []byte{}, nil
+	}
 	if rc != C.WILIS_ERR_BUF_TOO_SMALL && rc != C.WILIS_OK {
 		return nil, mapErr(rc)
 	}

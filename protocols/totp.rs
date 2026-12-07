@@ -33,15 +33,29 @@ pub fn encode_base32(data: &[u8]) -> String {
     out
 }
 
-/// Decodes RFC 4648 Base32 text (case-insensitive, ignores spaces/hyphens and optional `=` padding).
+/// Decodes strict RFC 4648 Base32 text (case-insensitive, ignores spaces/hyphens, validates
+/// trailing `=` padding position/quantum length, invalid remainder lengths `{1, 3, 6}`, and
+/// zero-valued unused trailing bits).
 pub fn decode_base32(input: &str) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut buffer: u32 = 0;
     let mut bits: u32 = 0;
+    let mut data_chars: usize = 0;
+    let mut pad_chars: usize = 0;
 
     for ch in input.bytes() {
-        if ch.is_ascii_whitespace() || ch == b'-' || ch == b'=' {
+        if ch.is_ascii_whitespace() || ch == b'-' {
             continue;
+        }
+        if ch == b'=' {
+            pad_chars += 1;
+            continue;
+        }
+        if pad_chars > 0 {
+            zeroize_bytes(&mut out);
+            return Err(WilisError::InvalidEncoding(
+                "unexpected data character after Base32 '=' padding".into(),
+            ));
         }
         let val: u32 = match ch {
             b'A'..=b'Z' => (ch - b'A') as u32,
@@ -55,6 +69,7 @@ pub fn decode_base32(input: &str) -> Result<Vec<u8>> {
                 )));
             }
         };
+        data_chars += 1;
         buffer = (buffer << 5) | val;
         bits += 5;
         if bits >= 8 {
@@ -62,8 +77,35 @@ pub fn decode_base32(input: &str) -> Result<Vec<u8>> {
             out.push(((buffer >> bits) & 0xFF) as u8);
         }
     }
-    if out.is_empty() {
+
+    if data_chars == 0 || out.is_empty() {
+        zeroize_bytes(&mut out);
         return Err(WilisError::InvalidEncoding("empty Base32 secret".into()));
+    }
+    let rem = data_chars % 8;
+    if matches!(rem, 1 | 3 | 6) {
+        zeroize_bytes(&mut out);
+        return Err(WilisError::InvalidEncoding(format!(
+            "invalid RFC 4648 Base32 quantum length (remainder {rem})"
+        )));
+    }
+    if pad_chars > 0 {
+        let expected_pad = if rem == 0 { 0 } else { 8 - rem };
+        if pad_chars != expected_pad {
+            zeroize_bytes(&mut out);
+            return Err(WilisError::InvalidEncoding(format!(
+                "invalid Base32 padding length (got {pad_chars}, expected {expected_pad})"
+            )));
+        }
+    }
+    if bits > 0 {
+        let leftover_mask = (1u32 << bits) - 1;
+        if (buffer & leftover_mask) != 0 {
+            zeroize_bytes(&mut out);
+            return Err(WilisError::InvalidEncoding(
+                "non-canonical non-zero trailing bits in Base32 input".into(),
+            ));
+        }
     }
     Ok(out)
 }
@@ -94,7 +136,8 @@ pub fn generate_hotp(secret: &[u8], counter: u64, digits: u32) -> Result<String>
     let tag = mac(&mac_key, &counter.to_be_bytes());
     zeroize_bytes(&mut mac_key);
 
-    let offset = (tag[31] & 0x1B) as usize; // 0..=27 so offset+4 <= 31
+    // RFC 4226 §5.4 standard dynamic truncation: low 4 bits of final MAC byte (0..=15; 15 + 4 <= 32)
+    let offset = (tag[31] & 0x0F) as usize;
     let bin_code = (((tag[offset] & 0x7F) as u32) << 24)
         | ((tag[offset + 1] as u32) << 16)
         | ((tag[offset + 2] as u32) << 8)
